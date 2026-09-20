@@ -108,6 +108,17 @@ fun formatSetSummaryText(set: SwimWorkoutSet): String {
     return if (parts.isEmpty()) "Set (Unspecified)" else parts.joinToString(" • ")
 }
 
+fun workoutFormHasUnsavedChanges(
+    originalName: String,
+    originalNote: String,
+    originalSets: List<SwimWorkoutSet>,
+    name: String,
+    note: String,
+    sets: List<SwimWorkoutSet>
+): Boolean {
+    return name != originalName || note != originalNote || sets != originalSets
+}
+
 fun formatWorkoutSetsSummary(sets: List<SwimWorkoutSet>): String {
     if (sets.isEmpty()) return "No sets added yet."
     return sets.sortedBy { it.sortOrder }

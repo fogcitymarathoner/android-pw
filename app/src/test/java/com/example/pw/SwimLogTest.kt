@@ -202,7 +202,72 @@ class SwimLogTest {
         assertEquals("", set.fins)
         assertEquals(0, set.sortOrder)
     }
+
+    @Test
+    fun testNormalizeSwimDate_AdditionalPatterns() {
+        val currentYear = Calendar.getInstance().get(Calendar.YEAR)
+        assertEquals("$currentYear-01-05", normalizeSwimDate("1/5"))
+        assertEquals("$currentYear-02-08", normalizeSwimDate("02/8"))
+        assertEquals("2024-12-31", normalizeSwimDate("12/31/2024"))
+    }
+
+    @Test
+    fun testCalculateMilesFromMeters_EdgeCases() {
+        assertEquals("6.21", calculateMilesFromMeters("10000"))
+        assertEquals("0.93", calculateMilesFromMeters("1500.5"))
+        assertEquals("", calculateMilesFromMeters("abc"))
+        assertEquals("", calculateMilesFromMeters("0"))
+    }
+
+    @Test
+    fun testFormatDateForDisplay_EdgeCases() {
+        assertEquals("1/5/2026", formatDateForDisplay("2026-1-5"))
+        assertEquals("2026/01/05", formatDateForDisplay("2026/01/05"))
+        assertEquals("—", formatDateForDisplay(""))
+    }
+
+    @Test
+    fun testSwimUserKeys_SpecialSymbolsAndSingleWord() {
+        val keys = swimUserKeys("uid999", "test.user+tag#1@domain.com")
+        assertEquals(true, keys.contains("uid999"))
+        assertEquals(true, keys.contains("test_user+tag_1@domain_com"))
+        assertEquals(true, keys.contains("test_user+tag_1"))
+        assertEquals(false, keys.any { it.contains(".") || it.contains("#") || it.contains("$") })
+
+        val singleKeys = swimUserKeys("uid888", "standalone")
+        assertEquals(listOf("uid888", "standalone"), singleKeys)
+    }
+
+    @Test
+    fun testWorkoutFormHasUnsavedChanges() {
+        val originalSets = listOf(SwimWorkoutSet(id = "s1", distance = "200", description = "Warmup"))
+
+        assertEquals(
+            false,
+            workoutFormHasUnsavedChanges("Endurance", "Aerobic", originalSets, "Endurance", "Aerobic", originalSets)
+        )
+        assertEquals(
+            true,
+            workoutFormHasUnsavedChanges("Endurance", "Aerobic", originalSets, "Sprint", "Aerobic", originalSets)
+        )
+        assertEquals(
+            true,
+            workoutFormHasUnsavedChanges("Endurance", "Aerobic", originalSets, "Endurance", "Hard", originalSets)
+        )
+        assertEquals(
+            true,
+            workoutFormHasUnsavedChanges(
+                "Endurance",
+                "Aerobic",
+                originalSets,
+                "Endurance",
+                "Aerobic",
+                originalSets + SwimWorkoutSet(id = "s2", distance = "400")
+            )
+        )
+    }
 }
+
 
 
 

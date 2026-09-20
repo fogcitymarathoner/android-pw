@@ -2257,7 +2257,9 @@ fun SwimScreen(
         )
     }
 
-    val closeWorkoutForm = { workoutFormMode = null }
+    val closeWorkoutForm = {
+        workoutFormMode = null
+    }
     val saveWorkoutForm: (SwimWorkout, List<SwimWorkoutSet>) -> Unit = { updatedWorkout, updatedSets ->
         val wId = updatedWorkout.id?.ifBlank { UUID.randomUUID().toString() } ?: UUID.randomUUID().toString()
         val finalWorkout = updatedWorkout.copy(id = wId, setCount = updatedSets.size)
@@ -3192,20 +3194,66 @@ fun SwimWorkoutForm(
     onDuplicate: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null
 ) {
-    var name by remember { mutableStateOf(workout.name) }
-    var note by remember { mutableStateOf(workout.note) }
-    var setsList by remember { mutableStateOf(existingSets.toList()) }
+    val originalName = remember(workout.id, workout.name) { workout.name }
+    val originalNote = remember(workout.id, workout.note) { workout.note }
+    val originalSets = remember(workout.id, existingSets) { existingSets.map { it } }
+
+    var name by remember(workout.id, workout.name) { mutableStateOf(workout.name) }
+    var note by remember(workout.id, workout.note) { mutableStateOf(workout.note) }
+    var setsList by remember(workout.id, existingSets) { mutableStateOf(existingSets.toList()) }
     var editingSet by remember { mutableStateOf<SwimWorkoutSet?>(null) }
     var showAddSet by remember { mutableStateOf(false) }
     var actionsOpen by remember { mutableStateOf(false) }
+    var discardPromptVisible by remember { mutableStateOf(false) }
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    val hasUnsavedChanges = workoutFormHasUnsavedChanges(
+        originalName = originalName,
+        originalNote = originalNote,
+        originalSets = originalSets,
+        name = name,
+        note = note,
+        sets = setsList
+    )
+
+    val requestDismiss = {
+        if (hasUnsavedChanges) {
+            discardPromptVisible = true
+        } else {
+            currentOnDismiss()
+        }
+    }
 
     val closeSetForm = {
         showAddSet = false
         editingSet = null
     }
 
-    BackHandler {
-        if (showAddSet || editingSet != null) closeSetForm() else onDismiss()
+    BackHandler(enabled = !discardPromptVisible) {
+        if (showAddSet || editingSet != null) closeSetForm() else requestDismiss()
+    }
+
+    if (discardPromptVisible) {
+        AlertDialog(
+            onDismissRequest = { discardPromptVisible = false },
+            title = { Text("Discard changes?") },
+            text = { Text("You have unsaved workout changes. Discard them?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        discardPromptVisible = false
+                        currentOnDismiss()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.testTag("btn_confirm_discard_workout")
+                ) { Text("Discard") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { discardPromptVisible = false },
+                    modifier = Modifier.testTag("btn_keep_editing_workout")
+                ) { Text("Keep Editing") }
+            }
+        )
     }
 
     if (showAddSet || editingSet != null) {
@@ -3225,19 +3273,20 @@ fun SwimWorkoutForm(
                 closeSetForm()
             }
         )
-        return
-    }
-
-    Scaffold(
+    } else Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text(if (isNew) "Add Workout" else "Edit Workout") },
                 navigationIcon = {
-                    IconButton(onClick = onDismiss, modifier = Modifier.testTag("btn_cancel_workout")) {
+                    IconButton(onClick = requestDismiss) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
                 actions = {
+                    TextButton(
+                        onClick = requestDismiss,
+                        modifier = Modifier.testTag("btn_cancel_workout")
+                    ) { Text("Cancel") }
                     TextButton(
                         onClick = {
                             if (name.isNotBlank()) {
