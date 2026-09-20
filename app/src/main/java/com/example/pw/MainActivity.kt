@@ -17,7 +17,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -32,6 +37,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.NavHostController
@@ -41,6 +49,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.pw.ui.theme.PwTheme
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
@@ -159,6 +168,18 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
+                        composable("swim") {
+                            currentUserUid?.let { uid ->
+                                var hideBottomBar by remember { mutableStateOf(false) }
+                                MainLayout(userId = uid, navController, hideBottomBar = hideBottomBar) {
+                                    SwimScreen(
+                                        userId = uid,
+                                        userEmail = currentUserEmail ?: "",
+                                        onFullScreenFormChange = { hideBottomBar = it }
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -189,6 +210,7 @@ fun safeToast(context: android.content.Context, message: String, duration: Int =
 fun MainLayout(
     userId: String,
     navController: NavHostController,
+    hideBottomBar: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -196,7 +218,7 @@ fun MainLayout(
 
     Scaffold(
         bottomBar = {
-            NavigationBar {
+            if (!hideBottomBar) NavigationBar {
                 NavigationBarItem(
                     icon = { Icon(Icons.Default.Password, contentDescription = null) },
                     label = { Text("Passwords") },
@@ -218,6 +240,13 @@ fun MainLayout(
                     onClick = { navController.navigate("subscriptions") { launchSingleTop = true } },
                     modifier = Modifier.testTag("nav_subs")
                 )
+                NavigationBarItem(
+                    icon = { Icon(Icons.Default.Pool, contentDescription = null) },
+                    label = { Text("Swim") },
+                    selected = currentRoute == "swim",
+                    onClick = { navController.navigate("swim") { launchSingleTop = true } },
+                    modifier = Modifier.testTag("nav_swim")
+                )
             }
         }
     ) { paddingValues ->
@@ -233,10 +262,64 @@ fun AuthScreen(onDebugLogin: (String, String) -> Unit) {
     val scope = rememberCoroutineScope()
     var statusText by remember { mutableStateOf("Ready to Sign In") }
     
+    val webClientId = BuildConfig.GOOGLE_WEB_CLIENT_ID.ifBlank {
+        "1007972461429-5crengcmsltgd0gs748urevthpi1clv6.apps.googleusercontent.com"
+    }
+
+    val googleSignInClient = remember {
+        val gso = com.google.android.gms.auth.api.signin.GoogleSignInOptions.Builder(
+            com.google.android.gms.auth.api.signin.GoogleSignInOptions.DEFAULT_SIGN_IN
+        )
+            .requestIdToken(webClientId)
+            .requestEmail()
+            .build()
+        com.google.android.gms.auth.api.signin.GoogleSignIn.getClient(context, gso)
+    }
+
+    val legacySignInLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            val task = com.google.android.gms.auth.api.signin.GoogleSignIn.getSignedInAccountFromIntent(result.data)
+            try {
+                val account = task.getResult(com.google.android.gms.common.api.ApiException::class.java)
+                val idToken = account?.idToken
+                if (idToken != null) {
+                    statusText = "Firebase sign-in..."
+                    scope.launch {
+                        try {
+                            val firebaseCredential = GoogleAuthProvider.getCredential(idToken, null)
+                            Firebase.auth.signInWithCredential(firebaseCredential).await()
+                            statusText = "Success!"
+                        } catch (e: Exception) {
+                            statusText = "Firebase auth error: ${e.message}"
+                        }
+                    }
+                } else {
+                    statusText = "Failed to obtain ID token"
+                }
+            } catch (e: com.google.android.gms.common.api.ApiException) {
+                statusText = "Google Sign-In failed (code ${e.statusCode}): ${e.message}"
+            }
+        } else {
+            statusText = "Sign-In cancelled"
+        }
+    }
+
+    fun launchLegacyGoogleSignIn() {
+        statusText = "Launching Google Sign-In..."
+        googleSignInClient.signOut().addOnCompleteListener {
+            try {
+                legacySignInLauncher.launch(googleSignInClient.signInIntent)
+            } catch (e: Exception) {
+                statusText = "Error launching Sign-In: ${e.message}"
+            }
+        }
+    }
+
     val credentialManager = try {
         androidx.credentials.CredentialManager.create(context)
     } catch (e: Exception) {
-        statusText = "Error creating CredentialManager: ${e.message}"
         null
     }
 
@@ -250,47 +333,51 @@ fun AuthScreen(onDebugLogin: (String, String) -> Unit) {
         Text(text = statusText, color = MaterialTheme.colorScheme.secondary)
         Spacer(modifier = Modifier.height(32.dp))
         Button(onClick = {
-            Log.e("PW_AUTH", "Sign in with Google button clicked - v3")
+            Log.e("PW_AUTH", "Sign in with Google button clicked")
             statusText = "Sign-in button clicked..."
             safeToast(context, "Sign-in started...")
             
             if (credentialManager == null) {
-                statusText = "CredentialManager is NULL"
+                launchLegacyGoogleSignIn()
                 return@Button
             }
 
             scope.launch {
                 try {
-                    statusText = "Generating nonce..."
                     val rawNonce = UUID.randomUUID().toString()
                     val bytes = rawNonce.toByteArray()
                     val md = java.security.MessageDigest.getInstance("SHA-256")
                     val digest = md.digest(bytes)
                     val hashedNonce = digest.fold("") { str, it -> str + "%02x".format(it) }
 
-                    statusText = "Creating request for ID: ${BuildConfig.GOOGLE_WEB_CLIENT_ID}"
-
                     val googleIdOption = GetGoogleIdOption.Builder()
                         .setFilterByAuthorizedAccounts(false)
-                        .setServerClientId(BuildConfig.GOOGLE_WEB_CLIENT_ID)
+                        .setServerClientId(webClientId)
                         .setNonce(hashedNonce)
                         .setAutoSelectEnabled(false) 
+                        .build()
+
+                    val signInWithGoogleOption = GetSignInWithGoogleOption.Builder(webClientId)
+                        .setNonce(hashedNonce)
                         .build()
 
                     statusText = "Requesting Auth..."
                     
                     val request = androidx.credentials.GetCredentialRequest.Builder()
                         .addCredentialOption(googleIdOption)
+                        .addCredentialOption(signInWithGoogleOption)
                         .build()
 
                     val result = try {
                         credentialManager.getCredential(context as android.app.Activity, request)
                     } catch (e: androidx.credentials.exceptions.GetCredentialException) {
-                        Log.e("PW_AUTH", "Full Exception: ", e)
-                        statusText = "Error: ${e::class.java.simpleName}\n${e.message}"
+                        Log.e("PW_AUTH", "CredentialManager failed, trying GoogleSignInClient: ${e.message}")
+                        statusText = "Falling back to Google Sign-In..."
+                        launchLegacyGoogleSignIn()
                         return@launch
                     } catch (e: Exception) {
-                        statusText = "System error: ${e.message}"
+                        Log.e("PW_AUTH", "CredentialManager system error, trying GoogleSignInClient: ${e.message}")
+                        launchLegacyGoogleSignIn()
                         return@launch
                     }
 
@@ -304,7 +391,6 @@ fun AuthScreen(onDebugLogin: (String, String) -> Unit) {
                             GoogleIdTokenCredential.createFrom(credential.data)
                         }
                     } catch (e: Exception) { 
-                        statusText = "Token conversion error"
                         null 
                     }
 
@@ -314,16 +400,17 @@ fun AuthScreen(onDebugLogin: (String, String) -> Unit) {
                         Firebase.auth.signInWithCredential(firebaseCredential).await()
                         statusText = "Success!"
                     } else {
-                        statusText = "Token extraction failed"
+                        launchLegacyGoogleSignIn()
                     }
                 } catch (e: Exception) {
-                    statusText = "Fatal Error: ${e.message}"
-                    safeToast(context, "Failed: ${e.message}", Toast.LENGTH_LONG)
+                    launchLegacyGoogleSignIn()
                 }
             }
         }) {
             Text("Sign in with Google")
         }
+
+        Spacer(modifier = Modifier.height(12.dp))
 
         TextButton(
             onClick = {
@@ -353,9 +440,31 @@ fun PasswordsScreen(userId: String, userEmail: String, activity: MainActivity) {
     val isMockUser = userId.startsWith("debug_")
 
     if (!isMockUser) {
+        DisposableEffect(Unit) {
+            val rootRef = Firebase.realtimeDbRef
+            rootRef.addListenerForSingleValueEvent(object : ValueEventListener {
+                override fun onDataChange(snapshot: DataSnapshot) {
+                    Log.e("PW_DB_INSPECT", "Root Snapshot exists: ${snapshot.exists()}, childrenCount: ${snapshot.childrenCount}")
+                    snapshot.children.forEach { child ->
+                        Log.e("PW_DB_INSPECT", "Root Child Key: '${child.key}', childrenCount: ${child.childrenCount}")
+                        if (child.hasChildren()) {
+                            child.children.take(10).forEach { subChild ->
+                                Log.e("PW_DB_INSPECT", "  SubChild Key: '${subChild.key}', val: ${subChild.value?.toString()?.take(100)}")
+                            }
+                        }
+                    }
+                }
+                override fun onCancelled(error: DatabaseError) {
+                    Log.e("PW_DB_INSPECT", "Root DB Read Cancelled: ${error.message}", error.toException())
+                }
+            })
+            onDispose {}
+        }
+
         val userKeys = remember(userId, userEmail) {
             val sanitized = userEmail.replace(".", "_").replace("#", "_").replace("$", "_").replace("[", "_").replace("]", "_")
-            listOfNotNull(userId, if (sanitized.isNotBlank() && sanitized != userId) sanitized else null).distinct()
+            val prefix = userEmail.substringBefore("@")
+            listOfNotNull(userId, sanitized, prefix).filter { it.isNotBlank() }.distinct()
         }
 
         DisposableEffect(userKeys) {
@@ -365,7 +474,9 @@ fun PasswordsScreen(userId: String, userEmail: String, activity: MainActivity) {
             userKeys.forEach { key ->
                 val refs = listOf(
                     Firebase.realtimeDbRef.child("users").child(key).child("passwords"),
-                    Firebase.realtimeDbRef.child("passwords").child(key)
+                    Firebase.realtimeDbRef.child("passwords").child(key),
+                    Firebase.realtimeDbRef.child("users").child(key),
+                    Firebase.realtimeDbRef.child("passwords")
                 )
 
                 refs.forEach { ref ->
@@ -374,15 +485,32 @@ fun PasswordsScreen(userId: String, userEmail: String, activity: MainActivity) {
                             val pathKey = ref.toString()
                             val pathMap = mutableMapOf<String, PwEntity>()
                             for (child in snapshot.children) {
-                                val vendor = child.child("vendor").value?.toString() ?: ""
-                                val account = child.child("account").value?.toString() ?: ""
-                                val pw = child.child("pw").value?.toString() ?: ""
-                                val memo = child.child("memo").value?.toString() ?: ""
-                                val childKey = child.key ?: UUID.randomUUID().toString()
-                                pathMap[childKey] = PwEntity(id = childKey, vendor = vendor, account = account, pw = pw, memo = memo)
+                                val vendor = child.child("vendor").value?.toString() 
+                                    ?: child.child("name").value?.toString() 
+                                    ?: child.child("title").value?.toString() 
+                                    ?: child.child("site").value?.toString() 
+                                    ?: ""
+                                val account = child.child("account").value?.toString() 
+                                    ?: child.child("username").value?.toString() 
+                                    ?: child.child("email").value?.toString() 
+                                    ?: child.child("user").value?.toString() 
+                                    ?: ""
+                                val pw = child.child("pw").value?.toString() 
+                                    ?: child.child("password").value?.toString() 
+                                    ?: child.child("pass").value?.toString() 
+                                    ?: ""
+                                val memo = child.child("memo").value?.toString() 
+                                    ?: child.child("notes").value?.toString() 
+                                    ?: child.child("note").value?.toString() 
+                                    ?: ""
+                                
+                                if (vendor.isNotBlank() || pw.isNotBlank() || account.isNotBlank()) {
+                                    val childKey = child.key ?: UUID.randomUUID().toString()
+                                    pathMap[childKey] = PwEntity(id = childKey, vendor = vendor, account = account, pw = pw, memo = memo)
+                                }
                             }
                             passwordMap[pathKey] = pathMap
-                            val mergedList = passwordMap.values.flatMap { it.values }.distinctBy { "${it.vendor}_${it.account}_${it.pw}" }
+                            val mergedList = passwordMap.values.flatMap { it.values }.distinctBy { it.id }
                             scope.launch(Dispatchers.Main) {
                                 passwords = mergedList
                             }
@@ -528,7 +656,8 @@ fun ExpensesScreen(userId: String, userEmail: String) {
 
     val userKeys = remember(userId, userEmail) {
         val sanitized = userEmail.replace(".", "_").replace("#", "_").replace("$", "_").replace("[", "_").replace("]", "_")
-        listOfNotNull(userId, if (sanitized.isNotBlank() && sanitized != userId) sanitized else null).distinct()
+        val prefix = userEmail.substringBefore("@")
+        listOfNotNull(userId, sanitized, prefix).filter { it.isNotBlank() }.distinct()
     }
 
     DisposableEffect(userKeys) {
@@ -999,7 +1128,8 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
     if (!isMockUser) {
         val userKeys = remember(userId, userEmail) {
             val sanitized = userEmail.replace(".", "_").replace("#", "_").replace("$", "_").replace("[", "_").replace("]", "_")
-            listOfNotNull(userId, if (sanitized.isNotBlank() && sanitized != userId) sanitized else null).distinct()
+            val prefix = userEmail.substringBefore("@")
+            listOfNotNull(userId, sanitized, prefix).filter { it.isNotBlank() }.distinct()
         }
 
         DisposableEffect(userKeys) {
@@ -1009,7 +1139,9 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
             userKeys.forEach { key ->
                 val refs = listOf(
                     Firebase.realtimeDbRef.child("users").child(key).child("subscriptions"),
-                    Firebase.realtimeDbRef.child("subscriptions").child(key)
+                    Firebase.realtimeDbRef.child("subscriptions").child(key),
+                    Firebase.realtimeDbRef.child("users").child(key),
+                    Firebase.realtimeDbRef.child("subscriptions")
                 )
 
                 refs.forEach { ref ->
@@ -1018,14 +1150,32 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
                             val pathKey = ref.toString()
                             val pathMap = mutableMapOf<String, Subscription>()
                             for (child in snapshot.children) {
-                                val name = child.child("name").value?.toString() ?: ""
-                                val account = child.child("account").value?.toString() ?: ""
-                                val amount = child.child("amount").value?.toString() ?: ""
-                                val dueDate = child.child("dueDate").value?.toString() ?: ""
-                                val period = child.child("period").value?.toString() ?: "monthly"
+                                val name = child.child("name").value?.toString() 
+                                    ?: child.child("title").value?.toString() 
+                                    ?: child.child("service").value?.toString() 
+                                    ?: child.child("vendor").value?.toString() 
+                                    ?: ""
+                                val account = child.child("account").value?.toString() 
+                                    ?: child.child("username").value?.toString() 
+                                    ?: child.child("email").value?.toString() 
+                                    ?: ""
+                                val amount = child.child("amount").value?.toString() 
+                                    ?: child.child("price").value?.toString() 
+                                    ?: child.child("cost").value?.toString() 
+                                    ?: ""
+                                val dueDate = child.child("dueDate").value?.toString() 
+                                    ?: child.child("date").value?.toString() 
+                                    ?: child.child("due").value?.toString() 
+                                    ?: ""
+                                val period = child.child("period").value?.toString() 
+                                    ?: child.child("frequency").value?.toString() 
+                                    ?: child.child("recurrence").value?.toString() 
+                                    ?: "monthly"
                                 val month = child.child("month").value?.toString() ?: ""
                                 val calendarDate = child.child("calendarDate").value?.toString() ?: ""
-                                val memo = child.child("memo").value?.toString() ?: ""
+                                val memo = child.child("memo").value?.toString() 
+                                    ?: child.child("notes").value?.toString() 
+                                    ?: ""
                                 val rawActive = child.child("isActive").value ?: child.child("active").value
                                 val isActive = when (rawActive) {
                                     is Boolean -> rawActive
@@ -1033,11 +1183,14 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
                                     is String -> rawActive.equals("true", ignoreCase = true) || rawActive == "1"
                                     else -> true
                                 }
-                                val childKey = child.key ?: UUID.randomUUID().toString()
-                                pathMap[childKey] = Subscription(id = childKey, name = name, account = account, amount = amount, dueDate = dueDate, period = period, month = month, calendarDate = calendarDate, memo = memo, isActive = isActive)
+
+                                if (name.isNotBlank() || dueDate.isNotBlank() || amount.isNotBlank()) {
+                                    val childKey = child.key ?: UUID.randomUUID().toString()
+                                    pathMap[childKey] = Subscription(id = childKey, name = name, account = account, amount = amount, dueDate = dueDate, period = period, month = month, calendarDate = calendarDate, memo = memo, isActive = isActive)
+                                }
                             }
                             subMap[pathKey] = pathMap
-                            val mergedList = subMap.values.flatMap { it.values }.distinctBy { "${it.name}_${it.dueDate}_${it.amount}" }
+                            val mergedList = subMap.values.flatMap { it.values }.distinctBy { it.id }
                             scope.launch(Dispatchers.Main) {
                                 subscriptions = mergedList
                             }
@@ -1786,6 +1939,1594 @@ fun ExpenseCard(item: ExpenseWithDetails, onEdit: () -> Unit, onDelete: () -> Un
                 IconButton(onClick = onEdit, modifier = Modifier.testTag("btn_edit_exp")) { Icon(Icons.Default.Edit, null) }
                 IconButton(onClick = onDelete, modifier = Modifier.testTag("btn_delete_exp")) { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) }
             }
+        }
+    }
+}
+
+private sealed class WorkoutFormMode {
+    data object Add : WorkoutFormMode()
+    data class Edit(val workout: SwimWorkout) : WorkoutFormMode()
+}
+
+@Composable
+fun SwimScreen(
+    userId: String,
+    userEmail: String,
+    onFullScreenFormChange: (Boolean) -> Unit = {}
+) {
+    var sessions by remember { mutableStateOf(listOf<SwimSession>()) }
+    var workouts by remember { mutableStateOf(listOf<SwimWorkout>()) }
+    var workoutSets by remember { mutableStateOf(listOf<SwimWorkoutSet>()) }
+
+    var searchQuery by remember { mutableStateOf("") }
+    var viewMode by remember { mutableStateOf("log") } // "log", "calendar", "workouts"
+    var showAddDialog by remember { mutableStateOf(false) }
+    var entryToEdit by remember { mutableStateOf<SwimSession?>(null) }
+    var entryToDelete by remember { mutableStateOf<SwimSession?>(null) }
+    val scope = rememberCoroutineScope()
+    val isMockUser = userId.startsWith("debug_")
+
+    val userKeysResult = remember(userId, userEmail) {
+        try {
+            Result.success(if (isMockUser) emptyList() else swimUserKeys(userId, userEmail))
+        } catch (e: Exception) {
+            Log.e("PW_CRASH", "Swim user key resolution crashed", e)
+            Result.failure(e)
+        }
+    }
+
+    val userKeys = userKeysResult.getOrElse { emptyList() }
+    if (userKeysResult.isFailure) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text("Swim screen failed to load", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Spacer(modifier = Modifier.height(8.dp))
+            Text("Check Android Studio Logcat for PW_CRASH", style = MaterialTheme.typography.bodyMedium)
+        }
+        return
+    }
+
+    if (!isMockUser) {
+        Log.e("PW_SYNC", "Swim screen userKeys=$userKeys userId=$userId userEmail=$userEmail")
+
+        DisposableEffect(userKeys) {
+            val listeners = mutableListOf<Pair<DatabaseReference, ValueEventListener>>()
+            val sessionMap = mutableMapOf<String, MutableMap<String, SwimSession>>()
+            val workoutMap = mutableMapOf<String, MutableMap<String, SwimWorkout>>()
+            val setMap = mutableMapOf<String, MutableMap<String, SwimWorkoutSet>>()
+
+            userKeys.forEach { key ->
+                val legacySessionRefs = listOf(
+                    Firebase.realtimeDbRef.child("users").child(key).child("swimSessions"),
+                    Firebase.realtimeDbRef.child("users").child(key).child("swim_sessions"),
+                    Firebase.realtimeDbRef.child("users").child(key).child("swim"),
+                    Firebase.realtimeDbRef.child("users").child(key).child("swim_data"),
+                    Firebase.realtimeDbRef.child("swimSessions").child(key),
+                    Firebase.realtimeDbRef.child("swim_sessions").child(key),
+                    Firebase.realtimeDbRef.child("swim").child(key),
+                    Firebase.realtimeDbRef.child("swim_data").child(key)
+                )
+
+                val refsSessions = legacySessionRefs.distinctBy { it.toString() }
+                refsSessions.forEach { ref ->
+                    val listener = object : ValueEventListener {
+                        override fun onDataChange(snapshot: DataSnapshot) {
+                            val pathKey = ref.toString()
+                            try {
+                                Log.e("PW_SYNC", "Swim sessions path=$pathKey children=${snapshot.childrenCount}")
+                                val pathMap = mutableMapOf<String, SwimSession>()
+                                for (child in snapshot.children) {
+                                    val date = normalizeSwimDate(child.child("date").value?.toString() ?: "")
+                                    val meters = child.child("meters").value?.toString() ?: ""
+                                    val miles = child.child("miles").value?.toString() ?: calculateMilesFromMeters(meters)
+                                    val stroke = child.child("stroke").value?.toString() ?: ""
+                                    val note = child.child("note").value?.toString() ?: ""
+                                    val extra = child.child("extra").value?.toString() ?: ""
+                                    val workoutId = child.child("remoteWorkoutId").value?.toString() ?: child.child("workoutId").value?.toString()
+                                    val workoutName = child.child("workoutName").value?.toString() ?: child.child("name").value?.toString()
+
+                                    val childKey = child.key ?: UUID.randomUUID().toString()
+                                    pathMap[childKey] = SwimSession(
+                                        id = childKey,
+                                        date = date,
+                                        meters = meters,
+                                        miles = miles,
+                                        stroke = stroke,
+                                        note = note,
+                                        extra = extra,
+                                        workoutId = workoutId,
+                                        workoutName = workoutName
+                                    )
+                                }
+                                sessionMap[pathKey] = pathMap
+                                val merged = sessionMap.values.flatMap { it.values }.distinctBy { it.id }.sortedByDescending { it.date }
+                                scope.launch(Dispatchers.Main) { sessions = merged }
+                            } catch (e: Exception) {
+                                Log.e("PW_SYNC", "Swim sessions parse failed for path=$pathKey", e)
+                            }
+                        }
+                        override fun onCancelled(error: DatabaseError) {
+                            Log.e("PW_SYNC", "Swim sessions listener error: ${error.message}")
+                        }
+                    }
+                    ref.addValueEventListener(listener)
+                    listeners.add(ref to listener)
+                }
+
+                val refsWorkouts = listOf(
+                    Firebase.realtimeDbRef.child("users").child(key).child("swimWorkouts"),
+                    Firebase.realtimeDbRef.child("users").child(key).child("swim_workouts"),
+                    Firebase.realtimeDbRef.child("users").child(key).child("workouts"),
+                    Firebase.realtimeDbRef.child("swimWorkouts").child(key),
+                    Firebase.realtimeDbRef.child("swim_workouts").child(key),
+                    Firebase.realtimeDbRef.child("workouts").child(key)
+                ).distinctBy { it.toString() }
+                refsWorkouts.forEach { ref ->
+                    val listener = object : ValueEventListener {
+                        override fun onDataChange(snapshot: DataSnapshot) {
+                            val pathKey = ref.toString()
+                            try {
+                                Log.e("PW_SYNC", "Swim workouts path=$pathKey children=${snapshot.childrenCount}")
+                                val pathMap = mutableMapOf<String, SwimWorkout>()
+                                for (child in snapshot.children) {
+                                    val name = child.child("name").value?.toString() ?: ""
+                                    val note = child.child("note").value?.toString() ?: ""
+                                    val setCount = (child.child("setCount").value as? Number)?.toInt() ?: 0
+                                    val childKey = child.key ?: UUID.randomUUID().toString()
+                                    pathMap[childKey] = SwimWorkout(id = childKey, name = name, note = note, setCount = setCount)
+                                }
+                                workoutMap[pathKey] = pathMap
+                                val merged = workoutMap.values.flatMap { it.values }.distinctBy { it.id }.sortedBy { it.name }
+                                scope.launch(Dispatchers.Main) { workouts = merged }
+                            } catch (e: Exception) {
+                                Log.e("PW_SYNC", "Swim workouts parse failed for path=$pathKey", e)
+                            }
+                        }
+                        override fun onCancelled(error: DatabaseError) {
+                            Log.e("PW_SYNC", "Swim workouts listener error: ${error.message}")
+                        }
+                    }
+                    ref.addValueEventListener(listener)
+                    listeners.add(ref to listener)
+                }
+
+                val refsSets = listOf(
+                    Firebase.realtimeDbRef.child("users").child(key).child("swimWorkoutSets"),
+                    Firebase.realtimeDbRef.child("users").child(key).child("swim_sets"),
+                    Firebase.realtimeDbRef.child("users").child(key).child("sets"),
+                    Firebase.realtimeDbRef.child("swimWorkoutSets").child(key),
+                    Firebase.realtimeDbRef.child("swim_sets").child(key),
+                    Firebase.realtimeDbRef.child("sets").child(key)
+                ).distinctBy { it.toString() }
+                refsSets.forEach { ref ->
+                    val listener = object : ValueEventListener {
+                        override fun onDataChange(snapshot: DataSnapshot) {
+                            val pathKey = ref.toString()
+                            try {
+                                Log.e("PW_SYNC", "Swim sets path=$pathKey children=${snapshot.childrenCount}")
+                                val pathMap = mutableMapOf<String, SwimWorkoutSet>()
+                                for (child in snapshot.children) {
+                                    val workoutId = child.child("remoteWorkoutId").value?.toString() ?: child.child("workoutId").value?.toString() ?: ""
+                                    val distance = child.child("distance").value?.toString() ?: ""
+                                    val description = child.child("description").value?.toString() ?: ""
+                                    val splitTotal = child.child("splitTotal").value?.toString() ?: ""
+                                    val equipment = child.child("equipment").value?.toString() ?: ""
+                                    val fins = child.child("fins").value?.toString() ?: ""
+                                    val sortOrder = (child.child("sortOrder").value as? Number)?.toInt() ?: 0
+                                    val childKey = child.key ?: UUID.randomUUID().toString()
+                                    pathMap[childKey] = SwimWorkoutSet(
+                                        id = childKey,
+                                        workoutId = workoutId,
+                                        distance = distance,
+                                        description = description,
+                                        splitTotal = splitTotal,
+                                        equipment = equipment,
+                                        fins = fins,
+                                        sortOrder = sortOrder
+                                    )
+                                }
+                                setMap[pathKey] = pathMap
+                                val merged = setMap.values.flatMap { it.values }.distinctBy { it.id }.sortedBy { it.sortOrder }
+                                scope.launch(Dispatchers.Main) { workoutSets = merged }
+                            } catch (e: Exception) {
+                                Log.e("PW_SYNC", "Swim sets parse failed for path=$pathKey", e)
+                            }
+                        }
+                        override fun onCancelled(error: DatabaseError) {
+                            Log.e("PW_SYNC", "Swim sets listener error: ${error.message}")
+                        }
+                    }
+                    ref.addValueEventListener(listener)
+                    listeners.add(ref to listener)
+                }
+            }
+
+            onDispose {
+                listeners.forEach { (ref, listener) -> ref.removeEventListener(listener) }
+            }
+        }
+    }
+
+    val filtered = remember(sessions, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isBlank()) sessions
+        else sessions.filter {
+            it.date.lowercase().contains(q) ||
+                it.meters.contains(q) ||
+                it.miles.contains(q) ||
+                it.note.lowercase().contains(q) ||
+                it.stroke.lowercase().contains(q) ||
+                (it.workoutName ?: "").lowercase().contains(q)
+        }
+    }
+
+    val totalMeters = remember(filtered) { filtered.sumOf { parseMetersNumber(it.meters) } }
+    val totalMiles = remember(filtered) { filtered.sumOf { parseMetersNumber(it.miles) } }
+
+    var workoutFormMode by remember { mutableStateOf<WorkoutFormMode?>(null) }
+    var workoutToDelete by remember { mutableStateOf<SwimWorkout?>(null) }
+
+    LaunchedEffect(workoutFormMode) {
+        onFullScreenFormChange(workoutFormMode != null)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onFullScreenFormChange(false) }
+    }
+
+    if (showAddDialog) {
+        SwimSessionDialog(
+            title = "Add Swim Session",
+            workouts = workouts,
+            onDismiss = { showAddDialog = false },
+            onSave = { date, meters, miles, stroke, note, extra, workoutId, workoutName ->
+                val newSession = SwimSession(
+                    id = UUID.randomUUID().toString(),
+                    date = date,
+                    meters = meters,
+                    miles = miles,
+                    stroke = stroke,
+                    note = note,
+                    extra = extra,
+                    workoutId = workoutId,
+                    workoutName = workoutName
+                )
+                if (isMockUser) {
+                    sessions = listOf(newSession) + sessions
+                } else {
+                    Firebase.realtimeDbRef.child("users").child(userId).child("swim_sessions").push().setValue(newSession)
+                }
+                showAddDialog = false
+            }
+        )
+    }
+
+    entryToEdit?.let { session ->
+        SwimSessionDialog(
+            title = "Edit Swim Session",
+            initialSession = session,
+            workouts = workouts,
+            onDismiss = { entryToEdit = null },
+            onSave = { date, meters, miles, stroke, note, extra, workoutId, workoutName ->
+                val updated = session.copy(
+                    date = date,
+                    meters = meters,
+                    miles = miles,
+                    stroke = stroke,
+                    note = note,
+                    extra = extra,
+                    workoutId = workoutId,
+                    workoutName = workoutName
+                )
+                if (isMockUser) {
+                    sessions = sessions.map { if (it.id == session.id) updated else it }
+                } else {
+                    session.id?.let { id ->
+                        Firebase.realtimeDbRef.child("users").child(userId).child("swim_sessions").child(id).setValue(updated)
+                    }
+                }
+                entryToEdit = null
+            }
+        )
+    }
+
+    entryToDelete?.let { session ->
+        AlertDialog(
+            onDismissRequest = { entryToDelete = null },
+            title = { Text("Delete Swim Session?") },
+            text = { Text("Delete session on ${session.date} (${session.meters}m)?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (isMockUser) {
+                            sessions = sessions.filter { it.id != session.id }
+                        } else {
+                            session.id?.let { id ->
+                                Firebase.realtimeDbRef.child("users").child(userId).child("swim_sessions").child(id).removeValue()
+                            }
+                        }
+                        entryToDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.testTag("btn_confirm_delete_swim")
+                ) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { entryToDelete = null }) { Text("Cancel") } }
+        )
+    }
+
+    val closeWorkoutForm = { workoutFormMode = null }
+    val saveWorkoutForm: (SwimWorkout, List<SwimWorkoutSet>) -> Unit = { updatedWorkout, updatedSets ->
+        val wId = updatedWorkout.id?.ifBlank { UUID.randomUUID().toString() } ?: UUID.randomUUID().toString()
+        val finalWorkout = updatedWorkout.copy(id = wId, setCount = updatedSets.size)
+
+        if (isMockUser) {
+            val otherWorkouts = workouts.filter { it.id != wId }
+            val otherSets = workoutSets.filter { it.workoutId != wId }
+            workouts = otherWorkouts + finalWorkout
+            workoutSets = otherSets + updatedSets
+        } else {
+            Firebase.realtimeDbRef.child("users").child(userId).child("swim_workouts").child(wId).setValue(finalWorkout)
+            workoutSets.filter { it.workoutId == wId }.forEach { oldSet ->
+                oldSet.id?.let { sid ->
+                    Firebase.realtimeDbRef.child("users").child(userId).child("swim_sets").child(sid).removeValue()
+                }
+            }
+            updatedSets.forEach { newSet ->
+                val sid = newSet.id?.ifBlank { UUID.randomUUID().toString() } ?: UUID.randomUUID().toString()
+                val setWithId = newSet.copy(id = sid, workoutId = wId)
+                Firebase.realtimeDbRef.child("users").child(userId).child("swim_sets").child(sid).setValue(setWithId)
+            }
+        }
+        closeWorkoutForm()
+    }
+    val logWorkoutFromTemplate: (SwimWorkout) -> Unit = { workout ->
+        val sets = workoutSets.filter { it.workoutId == workout.id }
+        val workoutMeters = calculateWorkoutTotalMeters(sets)
+        closeWorkoutForm()
+        entryToEdit = SwimSession(
+            date = todayIsoDate(),
+            meters = if (workoutMeters > 0) workoutMeters.toInt().toString() else "",
+            miles = calculateMilesFromMeters(if (workoutMeters > 0) workoutMeters.toInt().toString() else ""),
+            workoutId = workout.id,
+            workoutName = workout.name,
+            note = workout.name
+        )
+        showAddDialog = true
+    }
+    val duplicateWorkout: (SwimWorkout) -> Unit = { w ->
+        val newId = UUID.randomUUID().toString()
+        val clonedWorkout = w.copy(id = newId, name = "Copy of ${w.name.ifBlank { "Workout" }}")
+        val sets = workoutSets.filter { it.workoutId == w.id }.sortedBy { it.sortOrder }
+        val clonedSets = sets.map { s ->
+            s.copy(id = UUID.randomUUID().toString(), workoutId = newId)
+        }
+
+        if (isMockUser) {
+            workouts = workouts + clonedWorkout
+            workoutSets = workoutSets + clonedSets
+        } else {
+            Firebase.realtimeDbRef.child("users").child(userId).child("swim_workouts").child(newId).setValue(clonedWorkout)
+            clonedSets.forEach { cs ->
+                cs.id?.let { csid ->
+                    Firebase.realtimeDbRef.child("users").child(userId).child("swim_sets").child(csid).setValue(cs)
+                }
+            }
+        }
+        closeWorkoutForm()
+    }
+
+    workoutToDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { workoutToDelete = null },
+            title = { Text("Delete Swim Workout?") },
+            text = { Text("Delete '${target.name.ifBlank { "Untitled" }}' and all of its sets?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val wId = target.id
+                        if (wId != null) {
+                            if (isMockUser) {
+                                workouts = workouts.filter { it.id != wId }
+                                workoutSets = workoutSets.filter { it.workoutId != wId }
+                            } else {
+                                Firebase.realtimeDbRef.child("users").child(userId).child("swim_workouts").child(wId).removeValue()
+                                workoutSets.filter { it.workoutId == wId }.forEach { s ->
+                                    s.id?.let { sid ->
+                                        Firebase.realtimeDbRef.child("users").child(userId).child("swim_sets").child(sid).removeValue()
+                                    }
+                                }
+                            }
+                        }
+                        workoutToDelete = null
+                        closeWorkoutForm()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    modifier = Modifier.testTag("btn_confirm_delete_workout")
+                ) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { workoutToDelete = null }) { Text("Cancel") } }
+        )
+    }
+
+    val workoutFormModeValue = workoutFormMode
+    if (workoutFormModeValue != null) {
+        val targetWorkout = when (workoutFormModeValue) {
+            is WorkoutFormMode.Add -> SwimWorkout()
+            is WorkoutFormMode.Edit -> workoutFormModeValue.workout
+        }
+        val currentSets = workoutSets.filter { it.workoutId == targetWorkout.id }.sortedBy { it.sortOrder }
+        SwimWorkoutForm(
+            workout = targetWorkout,
+            existingSets = currentSets,
+            isNew = workoutFormModeValue is WorkoutFormMode.Add,
+            onDismiss = closeWorkoutForm,
+            onSave = saveWorkoutForm,
+            onLog = if (workoutFormModeValue is WorkoutFormMode.Edit) {
+                { logWorkoutFromTemplate(targetWorkout) }
+            } else null,
+            onDuplicate = if (workoutFormModeValue is WorkoutFormMode.Edit) {
+                { duplicateWorkout(targetWorkout) }
+            } else null,
+            onDelete = if (workoutFormModeValue is WorkoutFormMode.Edit) {
+                { workoutToDelete = targetWorkout }
+            } else null
+        )
+    } else Scaffold(
+        floatingActionButton = {
+            FloatingActionButton(
+                onClick = {
+                    if (viewMode == "workouts") {
+                        workoutFormMode = WorkoutFormMode.Add
+                    } else {
+                        showAddDialog = true
+                    }
+                },
+                containerColor = Color(0xFF0288D1),
+                contentColor = Color.White,
+                shape = CircleShape,
+                modifier = Modifier.testTag("fab_add_swim")
+            ) {
+                Icon(Icons.Default.Add, contentDescription = if (viewMode == "workouts") "Add Swim Workout" else "Add Swim Session")
+            }
+        }
+    ) { padding ->
+        Column(modifier = Modifier.padding(padding).padding(16.dp)) {
+            TopHeader(email = userEmail, title = "Swim Log")
+
+            Surface(
+                tonalElevation = 2.dp,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceAround,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(text = "Sessions", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                        Text(text = "${filtered.size}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(text = "Meters", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                        Text(text = "${totalMeters.toInt()} m", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(text = "Miles", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                        Text(text = String.format(Locale.US, "%.2f mi", totalMiles), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.Center
+            ) {
+                listOf("log" to "Log", "calendar" to "Calendar", "workouts" to "Workouts").forEach { (mode, label) ->
+                    FilterChip(
+                        selected = viewMode == mode,
+                        onClick = { viewMode = mode },
+                        label = { Text(label) },
+                        modifier = Modifier.padding(horizontal = 4.dp).testTag("btn_swim_mode_$mode")
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            when (viewMode) {
+                "log" -> {
+                    SearchBar(searchQuery) { searchQuery = it }
+
+                    LazyColumn(modifier = Modifier.weight(1f)) {
+                        items(filtered.size, key = { index -> swimSessionListKey(filtered[index], index) }) { index ->
+                            val item = filtered[index]
+                            SwimSessionCard(
+                                item = item,
+                                onEdit = { entryToEdit = item },
+                                onDelete = { entryToDelete = item }
+                            )
+                        }
+                    }
+                }
+
+                "calendar" -> {
+                    Box(modifier = Modifier.weight(1f)) {
+                        SwimCalendarView(
+                            sessions = filtered,
+                            onAddSessionForDate = { isoDate ->
+                                entryToEdit = SwimSession(date = isoDate)
+                                showAddDialog = true
+                            },
+                            onEditSession = { sess -> entryToEdit = sess },
+                            onDeleteSession = { sess -> entryToDelete = sess }
+                        )
+                    }
+                }
+
+                "workouts" -> {
+                    Box(modifier = Modifier.weight(1f)) {
+                        SwimWorkoutsView(
+                            workouts = workouts,
+                            workoutSets = workoutSets,
+                            onSelectWorkout = { workoutFormMode = WorkoutFormMode.Edit(it) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SwimSessionCard(item: SwimSession, onEdit: () -> Unit, onDelete: () -> Unit) {
+    Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).testTag("swim_card_${item.date}_${item.meters}")) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "${formatDateForDisplay(item.date)} • ${item.meters} m (${item.miles} mi)",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                if (item.stroke.isNotBlank()) {
+                    Text(text = "Stroke: ${item.stroke}", style = MaterialTheme.typography.bodyMedium)
+                }
+                if (!item.workoutName.isNullOrBlank()) {
+                    Text(
+                        text = "Workout: ${item.workoutName}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                if (item.note.isNotBlank() || item.extra.isNotBlank()) {
+                    Text(
+                        text = listOf(item.note, item.extra).filter { it.isNotBlank() }.joinToString(" • "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Row {
+                IconButton(onClick = onEdit, modifier = Modifier.testTag("btn_edit_swim")) { Icon(Icons.Default.Edit, null) }
+                IconButton(onClick = onDelete, modifier = Modifier.testTag("btn_delete_swim")) { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) }
+            }
+        }
+    }
+}
+
+@Composable
+fun SwimSessionDialog(
+    title: String,
+    initialSession: SwimSession? = null,
+    workouts: List<SwimWorkout>,
+    onDismiss: () -> Unit,
+    onSave: (date: String, meters: String, miles: String, stroke: String, note: String, extra: String, workoutId: String?, workoutName: String?) -> Unit
+) {
+    var date by remember { mutableStateOf(initialSession?.date?.ifBlank { todayIsoDate() } ?: todayIsoDate()) }
+    var mode by remember { mutableStateOf(if (initialSession?.workoutId != null) "workout" else "line") }
+    var selectedWorkoutId by remember { mutableStateOf(initialSession?.workoutId) }
+    var meters by remember { mutableStateOf(initialSession?.meters ?: "") }
+    var miles by remember { mutableStateOf(initialSession?.miles ?: "") }
+    var stroke by remember { mutableStateOf(initialSession?.stroke ?: "") }
+    var note by remember { mutableStateOf(initialSession?.note ?: "") }
+    var extra by remember { mutableStateOf(initialSession?.extra ?: "") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    listOf("line" to "Single Line", "workout" to "Workout Template").forEach { (m, label) ->
+                        FilterChip(
+                            selected = mode == m,
+                            onClick = { 
+                                mode = m 
+                                if (m == "line") selectedWorkoutId = null
+                            },
+                            label = { Text(label) },
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = date,
+                    onValueChange = { date = it },
+                    label = { Text("Date (YYYY-MM-DD)") },
+                    modifier = Modifier.fillMaxWidth().testTag("input_swim_date")
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+
+                if (mode == "workout") {
+                    Text("Select Workout:", style = MaterialTheme.typography.labelMedium)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    workouts.forEach { w ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { 
+                                    selectedWorkoutId = w.id 
+                                    if (note.isBlank()) note = w.name
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = selectedWorkoutId == w.id,
+                                onClick = { 
+                                    selectedWorkoutId = w.id 
+                                    if (note.isBlank()) note = w.name
+                                }
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(text = w.name, style = MaterialTheme.typography.bodyLarge)
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
+                OutlinedTextField(
+                    value = meters,
+                    onValueChange = { 
+                        meters = it 
+                        miles = calculateMilesFromMeters(it)
+                    },
+                    label = { Text("Meters") },
+                    modifier = Modifier.fillMaxWidth().testTag("input_swim_meters")
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+
+                OutlinedTextField(
+                    value = miles,
+                    onValueChange = { miles = it },
+                    label = { Text("Miles") },
+                    modifier = Modifier.fillMaxWidth().testTag("input_swim_miles")
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+
+                if (mode == "line") {
+                    OutlinedTextField(
+                        value = stroke,
+                        onValueChange = { stroke = it },
+                        label = { Text("Stroke (free, IM, breast...)") },
+                        modifier = Modifier.fillMaxWidth().testTag("input_swim_stroke")
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
+                OutlinedTextField(
+                    value = note,
+                    onValueChange = { note = it },
+                    label = { Text("Note") },
+                    modifier = Modifier.fillMaxWidth().testTag("input_swim_note")
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+
+                OutlinedTextField(
+                    value = extra,
+                    onValueChange = { extra = it },
+                    label = { Text("Extra") },
+                    modifier = Modifier.fillMaxWidth().testTag("input_swim_extra")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (date.isNotBlank() && meters.isNotBlank()) {
+                        val wName = workouts.find { it.id == selectedWorkoutId }?.name
+                        onSave(date, meters, miles, stroke, note, extra, selectedWorkoutId, wName)
+                    }
+                },
+                modifier = Modifier.testTag("btn_save_swim")
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.testTag("btn_cancel_swim")) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+fun SwimCalendarView(
+    sessions: List<SwimSession>,
+    onAddSessionForDate: (String) -> Unit = {},
+    onEditSession: (SwimSession) -> Unit = {},
+    onDeleteSession: (SwimSession) -> Unit = {}
+) {
+    var calendarState by remember { mutableStateOf(Calendar.getInstance()) }
+    var reportMode by remember { mutableStateOf("month") } // "year", "month", "week", "day"
+    val currentLocale = remember { Locale.getDefault() }
+
+    // Helper to calculate sessions for a given calendar filter
+    fun getSessionsForYear(year: Int): List<SwimSession> {
+        return sessions.filter { s ->
+            if (s.date.length >= 4) {
+                s.date.substring(0, 4).toIntOrNull() == year
+            } else false
+        }
+    }
+
+    fun getSessionsForMonth(year: Int, monthIndex: Int): List<SwimSession> {
+        val monthStr = String.format(Locale.US, "%02d", monthIndex + 1)
+        val prefix = String.format(Locale.US, "%04d-%s", year, monthStr)
+        return sessions.filter { s ->
+            s.date.startsWith(prefix) || formatDateForDisplay(s.date).endsWith("/$year") && formatDateForDisplay(s.date).startsWith("${monthIndex + 1}/")
+        }
+    }
+
+    fun getSessionsForDay(year: Int, monthIndex: Int, day: Int): List<SwimSession> {
+        val targetIso = String.format(Locale.US, "%04d-%02d-%02d", year, monthIndex + 1, day)
+        val targetDisplay = "${monthIndex + 1}/$day/$year"
+        return sessions.filter { s -> s.date == targetIso || formatDateForDisplay(s.date) == targetDisplay }
+    }
+
+    fun getSessionsForWeek(cal: Calendar): List<SwimSession> {
+        val (start, end) = getWeekDateRange(cal)
+        return sessions.filter { s ->
+            try {
+                val parts = s.date.split("-")
+                if (parts.size == 3) {
+                    val sCal = Calendar.getInstance().apply {
+                        set(Calendar.YEAR, parts[0].toInt())
+                        set(Calendar.MONTH, parts[1].toInt() - 1)
+                        set(Calendar.DAY_OF_MONTH, parts[2].toInt())
+                    }
+                    !sCal.before(start) && !sCal.after(end)
+                } else false
+            } catch (_: Exception) { false }
+        }
+    }
+
+    val currentYear = calendarState.get(Calendar.YEAR)
+    val currentMonth = calendarState.get(Calendar.MONTH)
+    val currentDay = calendarState.get(Calendar.DAY_OF_MONTH)
+
+    val activeSessions = remember(sessions, reportMode, calendarState) {
+        when (reportMode) {
+            "year" -> getSessionsForYear(currentYear)
+            "month" -> getSessionsForMonth(currentYear, currentMonth)
+            "week" -> getSessionsForWeek(calendarState)
+            "day" -> getSessionsForDay(currentYear, currentMonth, currentDay)
+            else -> sessions
+        }
+    }
+
+    val totalMeters = remember(activeSessions) { activeSessions.sumOf { parseMetersNumber(it.meters) } }
+    val totalMiles = remember(activeSessions) { activeSessions.sumOf { parseMetersNumber(it.miles) } }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Navigation Bar
+        Surface(
+            tonalElevation = 2.dp,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+        ) {
+            Column(modifier = Modifier.padding(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = {
+                        val newCal = calendarState.clone() as Calendar
+                        when (reportMode) {
+                            "year" -> newCal.add(Calendar.YEAR, -1)
+                            "month" -> newCal.add(Calendar.MONTH, -1)
+                            "week" -> newCal.add(Calendar.WEEK_OF_YEAR, -1)
+                            "day" -> newCal.add(Calendar.DAY_OF_YEAR, -1)
+                        }
+                        calendarState = newCal
+                    }) { Icon(Icons.Default.ChevronLeft, contentDescription = "Previous") }
+
+                    Text(
+                        text = formatCalendarHeaderTitle(reportMode, calendarState),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    IconButton(onClick = {
+                        val newCal = calendarState.clone() as Calendar
+                        when (reportMode) {
+                            "year" -> newCal.add(Calendar.YEAR, 1)
+                            "month" -> newCal.add(Calendar.MONTH, 1)
+                            "week" -> newCal.add(Calendar.WEEK_OF_YEAR, 1)
+                            "day" -> newCal.add(Calendar.DAY_OF_YEAR, 1)
+                        }
+                        calendarState = newCal
+                    }) { Icon(Icons.Default.ChevronRight, contentDescription = "Next") }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf("day" to "Day", "week" to "Week", "month" to "Month", "year" to "Year").forEach { (m, label) ->
+                            FilterChip(
+                                selected = reportMode == m,
+                                onClick = { reportMode = m },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    TextButton(onClick = { calendarState = Calendar.getInstance() }) {
+                        Text("Today")
+                    }
+                }
+            }
+        }
+
+        // Metrics Banner for Active Report Level
+        Surface(
+            color = MaterialTheme.colorScheme.primaryContainer,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                horizontalArrangement = Arrangement.SpaceAround,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("Sessions", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                    Text("${activeSessions.size}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("Distance", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                    Text("${totalMeters.toInt()} m", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("Miles", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                    Text(String.format(Locale.US, "%.2f mi", totalMiles), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        // Active Report View
+        Box(modifier = Modifier.weight(1f)) {
+            when (reportMode) {
+                "year" -> {
+                    // 12 Month Summary Grid
+                    val monthNames = listOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(12) { monthIdx ->
+                            val monthSessions = getSessionsForMonth(currentYear, monthIdx)
+                            val mTotalMeters = monthSessions.sumOf { parseMetersNumber(it.meters) }
+
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        val newCal = calendarState.clone() as Calendar
+                                        newCal.set(Calendar.MONTH, monthIdx)
+                                        calendarState = newCal
+                                        reportMode = "month"
+                                    },
+                                colors = CardDefaults.cardColors(
+                                    containerColor = if (monthSessions.isNotEmpty()) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column {
+                                        Text(monthNames[monthIdx], style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                        Text("${monthSessions.size} sessions", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Text(
+                                        text = "${mTotalMeters.toInt()} m",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (mTotalMeters > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                "month" -> {
+                    val daysInMonth = calendarState.getActualMaximum(Calendar.DAY_OF_MONTH)
+                    val firstDayOfMonth = (calendarState.clone() as Calendar).apply { set(Calendar.DAY_OF_MONTH, 1) }
+                    val firstDayOfWeek = firstDayOfMonth.get(Calendar.DAY_OF_WEEK)
+
+                    val days = remember(calendarState) {
+                        val list = mutableListOf<Int?>()
+                        repeat(firstDayOfWeek - 1) { list.add(null) }
+                        for (i in 1..daysInMonth) { list.add(i) }
+                        while (list.size % 7 != 0) { list.add(null) }
+                        list
+                    }
+
+                    val sessionsByDay = remember(sessions, currentMonth, currentYear) {
+                        val map = mutableMapOf<Int, List<SwimSession>>()
+                        for (day in 1..31) {
+                            val matched = getSessionsForDay(currentYear, currentMonth, day)
+                            if (matched.isNotEmpty()) map[day] = matched
+                        }
+                        map
+                    }
+
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
+                            listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat").forEach {
+                                Text(
+                                    text = it,
+                                    modifier = Modifier.weight(1f),
+                                    textAlign = TextAlign.Center,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            }
+                        }
+
+                        val rows = days.chunked(7)
+                        Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                            rows.forEach { rowDays ->
+                                Row(modifier = Modifier.fillMaxWidth().height(80.dp)) {
+                                    rowDays.forEach { day ->
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(80.dp)
+                                                .border(0.2.dp, Color.LightGray)
+                                                .background(
+                                                    if (day != null && isToday(day, calendarState)) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.2f)
+                                                    else Color.Transparent
+                                                )
+                                                .clickable(enabled = day != null) {
+                                                    if (day != null) {
+                                                        val newCal = calendarState.clone() as Calendar
+                                                        newCal.set(Calendar.DAY_OF_MONTH, day)
+                                                        calendarState = newCal
+                                                        reportMode = "day"
+                                                    }
+                                                }
+                                                .padding(2.dp)
+                                        ) {
+                                            if (day != null) {
+                                                val daySessions = sessionsByDay[day] ?: emptyList()
+                                                val dayMeters = daySessions.sumOf { parseMetersNumber(it.meters) }
+
+                                                Column {
+                                                    Text(
+                                                        text = day.toString(),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = if (isToday(day, calendarState)) FontWeight.Bold else FontWeight.Normal,
+                                                        color = MaterialTheme.colorScheme.onSurface
+                                                    )
+
+                                                    if (dayMeters > 0) {
+                                                        Surface(
+                                                            color = MaterialTheme.colorScheme.primary,
+                                                            shape = RoundedCornerShape(2.dp),
+                                                            modifier = Modifier.fillMaxWidth().padding(top = 2.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = "${dayMeters.toInt()}m",
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = Color.White,
+                                                                fontSize = 9.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                textAlign = TextAlign.Center,
+                                                                modifier = Modifier.padding(1.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                "week" -> {
+                    val (weekStart, _) = getWeekDateRange(calendarState)
+                    val daysOfWeek = (0..6).map { i ->
+                        (weekStart.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, i) }
+                    }
+
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            daysOfWeek.forEach { dayCal ->
+                                val daySessions = getSessionsForDay(dayCal.get(Calendar.YEAR), dayCal.get(Calendar.MONTH), dayCal.get(Calendar.DAY_OF_MONTH))
+                                val dayMeters = daySessions.sumOf { parseMetersNumber(it.meters) }
+                                val dayName = SimpleDateFormat("EEE", currentLocale).format(dayCal.time)
+                                val dayNum = dayCal.get(Calendar.DAY_OF_MONTH)
+
+                                Card(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable {
+                                            calendarState = dayCal
+                                            reportMode = "day"
+                                        },
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = if (dayMeters > 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
+                                    )
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(4.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Text(dayName, style = MaterialTheme.typography.labelSmall)
+                                        Text("$dayNum", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                        if (dayMeters > 0) {
+                                            Text("${dayMeters.toInt()}m", fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text("Week Swim Sessions (${activeSessions.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Spacer(modifier = Modifier.height(4.dp))
+
+                        if (activeSessions.isEmpty()) {
+                            Text("No swim sessions recorded for this week.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        } else {
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                items(activeSessions.size, key = { index -> swimSessionListKey(activeSessions[index], index) }) { index ->
+                                    val session = activeSessions[index]
+                                    SwimSessionCard(
+                                        item = session,
+                                        onEdit = { onEditSession(session) },
+                                        onDelete = { onDeleteSession(session) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                "day" -> {
+                    val dateIso = toIsoDate(calendarState)
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(onClick = { reportMode = "month" }) {
+                                Icon(Icons.Default.ArrowBack, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Back to Month")
+                            }
+
+                            Button(onClick = { onAddSessionForDate(dateIso) }) {
+                                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("+ Add Session for Date")
+                            }
+                        }
+
+                        if (activeSessions.isEmpty()) {
+                            Box(
+                                modifier = Modifier.fillMaxSize().padding(32.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("No sessions recorded on ${formatDateForDisplay(dateIso)}.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    Button(onClick = { onAddSessionForDate(dateIso) }) {
+                                        Text("Add Swim Session")
+                                    }
+                                }
+                            }
+                        } else {
+                            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(activeSessions.size, key = { index -> swimSessionListKey(activeSessions[index], index) }) { index ->
+                                    val session = activeSessions[index]
+                                    SwimSessionCard(
+                                        item = session,
+                                        onEdit = { onEditSession(session) },
+                                        onDelete = { onDeleteSession(session) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SwimWorkoutsView(
+    workouts: List<SwimWorkout>,
+    workoutSets: List<SwimWorkoutSet>,
+    onSelectWorkout: (SwimWorkout) -> Unit
+) {
+    var searchQuery by remember { mutableStateOf("") }
+
+    val filtered = remember(workouts, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isBlank()) workouts
+        else workouts.filter {
+            it.name.lowercase().contains(q) || it.note.lowercase().contains(q)
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        SearchBar(searchQuery) { searchQuery = it }
+        Spacer(modifier = Modifier.height(8.dp))
+
+        if (filtered.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxSize().padding(32.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = if (searchQuery.isBlank()) "No workout templates yet. Tap '+' to add a workout." else "No workouts match your search.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(filtered.size, key = { index -> swimWorkoutListKey(filtered[index], index) }) { index ->
+                    val w = filtered[index]
+                    val sets = workoutSets.filter { it.workoutId == w.id }.sortedBy { it.sortOrder }
+                    val totalMeters = calculateWorkoutTotalMeters(sets)
+
+                    SwimWorkoutCard(
+                        workout = w,
+                        sets = sets,
+                        totalMeters = totalMeters,
+                        onSelect = { onSelectWorkout(w) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SwimWorkoutCard(
+    workout: SwimWorkout,
+    sets: List<SwimWorkoutSet>,
+    totalMeters: Double,
+    onSelect: () -> Unit
+) {
+    Card(
+        onClick = onSelect,
+        modifier = Modifier.fillMaxWidth().testTag("workout_card_${workout.name}"),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = workout.name.ifBlank { "Untitled Workout" },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${totalMeters.toInt()}m • ${sets.size} ${if (sets.size == 1) "set" else "sets"}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (workout.note.isNotBlank()) {
+                    Text(
+                        text = workout.note,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Icon(
+                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = "Edit workout",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SwimWorkoutForm(
+    workout: SwimWorkout = SwimWorkout(),
+    existingSets: List<SwimWorkoutSet> = emptyList(),
+    isNew: Boolean = workout.id.isNullOrBlank(),
+    onDismiss: () -> Unit,
+    onSave: (SwimWorkout, List<SwimWorkoutSet>) -> Unit,
+    onLog: (() -> Unit)? = null,
+    onDuplicate: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null
+) {
+    var name by remember { mutableStateOf(workout.name) }
+    var note by remember { mutableStateOf(workout.note) }
+    var setsList by remember { mutableStateOf(existingSets.toList()) }
+    var editingSet by remember { mutableStateOf<SwimWorkoutSet?>(null) }
+    var showAddSet by remember { mutableStateOf(false) }
+    var actionsOpen by remember { mutableStateOf(false) }
+
+    val closeSetForm = {
+        showAddSet = false
+        editingSet = null
+    }
+
+    BackHandler {
+        if (showAddSet || editingSet != null) closeSetForm() else onDismiss()
+    }
+
+    if (showAddSet || editingSet != null) {
+        SwimSetEditForm(
+            initialSet = editingSet,
+            workoutId = workout.id ?: "",
+            onDismiss = closeSetForm,
+            onSave = { savedSet ->
+                if (editingSet == null) {
+                    setsList = setsList + savedSet.copy(sortOrder = setsList.size)
+                } else {
+                    val idx = setsList.indexOfFirst { it.id == savedSet.id }
+                    if (idx >= 0) {
+                        setsList = setsList.toMutableList().also { it[idx] = savedSet }
+                    }
+                }
+                closeSetForm()
+            }
+        )
+        return
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(if (isNew) "Add Workout" else "Edit Workout") },
+                navigationIcon = {
+                    IconButton(onClick = onDismiss, modifier = Modifier.testTag("btn_cancel_workout")) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    TextButton(
+                        onClick = {
+                            if (name.isNotBlank()) {
+                                onSave(workout.copy(name = name, note = note), setsList)
+                            }
+                        },
+                        enabled = name.isNotBlank(),
+                        modifier = Modifier.testTag("btn_save_workout")
+                    ) { Text("Save") }
+                    if (onLog != null || onDuplicate != null || onDelete != null) {
+                        Box {
+                            IconButton(
+                                onClick = { actionsOpen = true },
+                                modifier = Modifier.testTag("btn_workout_form_menu")
+                            ) {
+                                Icon(Icons.Default.MoreVert, contentDescription = "More actions")
+                            }
+                            DropdownMenu(expanded = actionsOpen, onDismissRequest = { actionsOpen = false }) {
+                                if (onLog != null) {
+                                    DropdownMenuItem(
+                                        text = { Text("Log Workout") },
+                                        onClick = { actionsOpen = false; onLog() },
+                                        modifier = Modifier.testTag("btn_log_workout")
+                                    )
+                                }
+                                if (onDuplicate != null) {
+                                    DropdownMenuItem(
+                                        text = { Text("Duplicate") },
+                                        onClick = { actionsOpen = false; onDuplicate() },
+                                        modifier = Modifier.testTag("btn_duplicate_workout")
+                                    )
+                                }
+                                if (onDelete != null) {
+                                    DropdownMenuItem(
+                                        text = { Text("Delete") },
+                                        onClick = { actionsOpen = false; onDelete() },
+                                        modifier = Modifier.testTag("btn_delete_workout")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            )
+        },
+        modifier = Modifier.testTag("workout_form")
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .padding(padding)
+                .padding(horizontal = 16.dp)
+                .fillMaxSize()
+        ) {
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("Workout Name") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("input_workout_name")
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+                value = note,
+                onValueChange = { note = it },
+                label = { Text("Note / Goal") },
+                modifier = Modifier.fillMaxWidth().testTag("input_workout_note")
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Sets (${setsList.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                TextButton(
+                    onClick = { showAddSet = true },
+                    modifier = Modifier.testTag("btn_add_set")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Text("Add Set")
+                }
+            }
+
+            if (setsList.isEmpty()) {
+                Box(
+                    modifier = Modifier.fillMaxSize().padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "No sets yet. Tap Add Set to build this workout.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 24.dp)
+                ) {
+                    items(setsList.size, key = { index -> swimSetListKey(setsList[index], index) }) { index ->
+                        val setRow = setsList[index]
+                        SwimSetSummaryCard(
+                            setRow = setRow,
+                            canMoveUp = index > 0,
+                            canMoveDown = index < setsList.lastIndex,
+                            onEdit = { editingSet = setRow },
+                            onMoveUp = {
+                                val list = setsList.toMutableList()
+                                val temp = list[index]
+                                list[index] = list[index - 1].copy(sortOrder = index)
+                                list[index - 1] = temp.copy(sortOrder = index - 1)
+                                setsList = list
+                            },
+                            onMoveDown = {
+                                val list = setsList.toMutableList()
+                                val temp = list[index]
+                                list[index] = list[index + 1].copy(sortOrder = index)
+                                list[index + 1] = temp.copy(sortOrder = index + 1)
+                                setsList = list
+                            },
+                            onDelete = {
+                                setsList = setsList.toMutableList().also { it.removeAt(index) }
+                                    .mapIndexed { i, s -> s.copy(sortOrder = i) }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SwimSetSummaryCard(
+    setRow: SwimWorkoutSet,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    onEdit: () -> Unit,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    onDelete: () -> Unit
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+
+    Card(
+        onClick = onEdit,
+        modifier = Modifier.fillMaxWidth().testTag("set_card_${setRow.id ?: setRow.distance}"),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = formatSetSummaryText(setRow),
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Box {
+                IconButton(onClick = { menuOpen = true }) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "Set actions")
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(text = { Text("Edit") }, onClick = { menuOpen = false; onEdit() })
+                    DropdownMenuItem(
+                        text = { Text("Move Up") },
+                        onClick = { menuOpen = false; onMoveUp() },
+                        enabled = canMoveUp
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Move Down") },
+                        onClick = { menuOpen = false; onMoveDown() },
+                        enabled = canMoveDown
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Delete") },
+                        onClick = { menuOpen = false; onDelete() }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SwimSetEditForm(
+    initialSet: SwimWorkoutSet?,
+    workoutId: String,
+    onDismiss: () -> Unit,
+    onSave: (SwimWorkoutSet) -> Unit
+) {
+    var distance by remember { mutableStateOf(initialSet?.distance ?: "") }
+    var description by remember { mutableStateOf(initialSet?.description ?: "") }
+    var splitTotal by remember { mutableStateOf(initialSet?.splitTotal ?: "") }
+    var equipment by remember { mutableStateOf(initialSet?.equipment ?: "") }
+    var fins by remember { mutableStateOf(initialSet?.fins ?: "") }
+
+    val canSave = distance.isNotBlank() || description.isNotBlank()
+
+    BackHandler(onBack = onDismiss)
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(if (initialSet == null) "Add Set" else "Edit Set") },
+                navigationIcon = {
+                    IconButton(onClick = onDismiss, modifier = Modifier.testTag("btn_cancel_set")) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    TextButton(
+                        onClick = {
+                            if (canSave) {
+                                val setItem = (initialSet ?: SwimWorkoutSet(
+                                    id = UUID.randomUUID().toString(),
+                                    workoutId = workoutId
+                                )).copy(
+                                    distance = distance,
+                                    description = description,
+                                    splitTotal = splitTotal,
+                                    equipment = equipment,
+                                    fins = fins
+                                )
+                                onSave(setItem)
+                            }
+                        },
+                        enabled = canSave,
+                        modifier = Modifier.testTag("btn_save_set")
+                    ) { Text("Save") }
+                }
+            )
+        },
+        modifier = Modifier.testTag("set_form")
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .padding(padding)
+                .padding(16.dp)
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+        ) {
+            OutlinedTextField(
+                value = distance,
+                onValueChange = { distance = it },
+                label = { Text("Distance in meters (e.g., 200, 4x100)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("input_set_distance")
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+                value = description,
+                onValueChange = { description = it },
+                label = { Text("Description / Stroke (e.g., Warmup, IM, Kick)") },
+                modifier = Modifier.fillMaxWidth().testTag("input_set_description")
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+                value = splitTotal,
+                onValueChange = { splitTotal = it },
+                label = { Text("Split / Interval (e.g., 3:00, @1:30)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+                value = equipment,
+                onValueChange = { equipment = it },
+                label = { Text("Equipment (Paddles, Buoy, Snorkel)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+                value = fins,
+                onValueChange = { fins = it },
+                label = { Text("Fins (Yes, Short fins, No)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
         }
     }
 }

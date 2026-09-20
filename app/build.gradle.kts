@@ -14,7 +14,8 @@ val localPropertiesFile = rootProject.file("local.properties")
 if (localPropertiesFile.exists()) {
     localProperties.load(localPropertiesFile.inputStream())
 }
-val googleWebClientId = localProperties.getProperty("GOOGLE_WEB_CLIENT_ID") ?: ""
+val googleWebClientId = localProperties.getProperty("GOOGLE_WEB_CLIENT_ID")?.takeIf { it.isNotBlank() }
+    ?: "1007972461429-5crengcmsltgd0gs748urevthpi1clv6.apps.googleusercontent.com"
 
 android {
     namespace = "com.example.pw"
