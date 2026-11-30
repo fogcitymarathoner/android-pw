@@ -7,5 +7,6 @@ import androidx.room.PrimaryKey
 data class Vendor(
     @PrimaryKey val remoteId: String, // Firebase Key
     val name: String,
-    val userId: String
+    val userId: String,
+    val isBusiness: Boolean = true
 )

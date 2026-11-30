@@ -47,11 +47,18 @@ class EntitiesTest {
     }
 
     @Test
-    fun testVendor_And_Category() {
-        val vendor = Vendor(remoteId = "v_1", name = "Target", userId = "u_1")
-        assertEquals("v_1", vendor.remoteId)
-        assertEquals("Target", vendor.name)
-        assertEquals("u_1", vendor.userId)
+    fun testVendor_DefaultsAndBusinessProperty() {
+        val defaultVendor = Vendor(remoteId = "v_1", name = "Target", userId = "u_1")
+        assertEquals("v_1", defaultVendor.remoteId)
+        assertEquals("Target", defaultVendor.name)
+        assertEquals("u_1", defaultVendor.userId)
+        assertEquals(true, defaultVendor.isBusiness)
+
+        val nonBusinessVendor = Vendor(remoteId = "v_2", name = "Personal Friend", userId = "u_1", isBusiness = false)
+        assertEquals(false, nonBusinessVendor.isBusiness)
+
+        val businessVendor = Vendor(remoteId = "v_3", name = "Office Supplies Co", userId = "u_1", isBusiness = true)
+        assertEquals(true, businessVendor.isBusiness)
 
         val category = Category(remoteId = "c_1", name = "Groceries", userId = "u_1")
         assertEquals("c_1", category.remoteId)
@@ -59,3 +66,4 @@ class EntitiesTest {
         assertEquals("u_1", category.userId)
     }
 }
+

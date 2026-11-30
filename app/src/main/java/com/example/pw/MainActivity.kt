@@ -706,7 +706,14 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                             snapshot.children.forEach { child ->
                                 val remoteId = child.key ?: return@forEach
                                 val name = child.child("name").value?.toString() ?: ""
-                                vendorsToSync.add(Vendor(remoteId = remoteId, name = name, userId = userId))
+                                val rawBusiness = child.child("isBusiness").value ?: child.child("business").value
+                                val isBusiness = when (rawBusiness) {
+                                    is Boolean -> rawBusiness
+                                    is Number -> rawBusiness.toInt() != 0
+                                    is String -> rawBusiness.equals("true", ignoreCase = true) || rawBusiness == "1"
+                                    else -> true
+                                }
+                                vendorsToSync.add(Vendor(remoteId = remoteId, name = name, userId = userId, isBusiness = isBusiness))
                             }
                             if (vendorsToSync.isNotEmpty()) vendorDao.insertAll(vendorsToSync)
                         }
@@ -767,14 +774,19 @@ fun ExpensesScreen(userId: String, userEmail: String) {
 
     // Vendors filtered by selected category for the workflow
     val vendorsForCategory = remember(vendors, selectedCategoryId, expensesWithDetails) {
-        if (selectedCategoryId == null) vendors.sortedBy { it.name }
+        val list = if (selectedCategoryId == null) vendors
         else {
             val vendorIdsInCategory = expensesWithDetails
                 .filter { it.expense.categoryId == selectedCategoryId }
                 .mapNotNull { it.expense.vendorId }
                 .toSet()
-            vendors.filter { it.remoteId in vendorIdsInCategory }.sortedBy { it.name }
+            vendors.filter { it.remoteId in vendorIdsInCategory }
         }
+        list.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+    }
+
+    val sortedCategories = remember(categories) {
+        categories.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
     }
 
     if (showAddDialog) {
@@ -821,20 +833,22 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                     if (!isMockUser) fbCategoriesRef.child(rid).setValue(mapOf("name" to name))
                 }
             },
-            onAddVendor = { name ->
+            onAddVendor = { name, isBusiness ->
                 scope.launch {
                     val rid = if (isMockUser) UUID.randomUUID().toString() else fbVendorsRef.push().key ?: ""
-                    vendorDao.insert(Vendor(remoteId = rid, name = name, userId = userId))
-                    if (!isMockUser) fbVendorsRef.child(rid).setValue(mapOf("name" to name))
+                    val newVendor = Vendor(remoteId = rid, name = name, userId = userId, isBusiness = isBusiness)
+                    vendorDao.insert(newVendor)
+                    if (!isMockUser) fbVendorsRef.child(rid).setValue(mapOf("name" to name, "isBusiness" to isBusiness, "business" to isBusiness))
                 }
-            }
+            },
+            onManageCategories = { showCategoryManageDialog = true },
+            onManageVendors = { showVendorManageDialog = true }
         )
     }
 
     if (showVendorManageDialog) {
-        ManageItemsDialog(
-            title = "Manage Vendors",
-            items = vendors.map { it.remoteId to it.name },
+        ManageVendorsDialog(
+            vendors = vendors,
             onDismiss = { showVendorManageDialog = false },
             onDelete = { id ->
                 scope.launch {
@@ -850,21 +864,12 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                     }
                 }
             },
-            onRename = { id, newName ->
+            onSaveVendor = { id, name, isBusiness ->
                 scope.launch {
-                    val vendor = vendors.find { it.remoteId == id }
-                    vendor?.let {
-                        val updated = it.copy(name = newName)
-                        vendorDao.insert(updated)
-                        if (!isMockUser) fbVendorsRef.child(id).child("name").setValue(newName)
-                    }
-                }
-            },
-            onAdd = { name ->
-                scope.launch {
-                    val rid = if (isMockUser) UUID.randomUUID().toString() else fbVendorsRef.push().key ?: ""
-                    vendorDao.insert(Vendor(remoteId = rid, name = name, userId = userId))
-                    if (!isMockUser) fbVendorsRef.child(rid).setValue(mapOf("name" to name))
+                    val rid = id ?: (if (isMockUser) UUID.randomUUID().toString() else fbVendorsRef.push().key ?: "")
+                    val updatedVendor = Vendor(remoteId = rid, name = name, userId = userId, isBusiness = isBusiness)
+                    vendorDao.insert(updatedVendor)
+                    if (!isMockUser) fbVendorsRef.child(rid).setValue(mapOf("name" to name, "isBusiness" to isBusiness, "business" to isBusiness))
                 }
             }
         )
@@ -946,14 +951,16 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                     newCatRef.setValue(mapOf("name" to name))
                 }
             },
-            onAddVendor = { name ->
+            onAddVendor = { name, isBusiness ->
                 scope.launch {
-                    val newVenRef = fbVendorsRef.push()
-                    val rid = newVenRef.key!!
-                    vendorDao.insert(Vendor(remoteId = rid, name = name, userId = userId))
-                    newVenRef.setValue(mapOf("name" to name))
+                    val rid = if (isMockUser) UUID.randomUUID().toString() else fbVendorsRef.push().key ?: ""
+                    val newVendor = Vendor(remoteId = rid, name = name, userId = userId, isBusiness = isBusiness)
+                    vendorDao.insert(newVendor)
+                    if (!isMockUser) fbVendorsRef.child(rid).setValue(mapOf("name" to name, "isBusiness" to isBusiness, "business" to isBusiness))
                 }
-            }
+            },
+            onManageCategories = { showCategoryManageDialog = true },
+            onManageVendors = { showVendorManageDialog = true }
         )
     }
 
@@ -1037,7 +1044,13 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                             },
                             modifier = Modifier.testTag("filter_cat_all")
                         )
-                        categories.forEach { c ->
+                        DropdownMenuItem(
+                            text = { Text("Manage Categories...", color = MaterialTheme.colorScheme.primary) },
+                            onClick = { catExpanded = false; showCategoryManageDialog = true },
+                            modifier = Modifier.testTag("filter_cat_manage_top")
+                        )
+                        HorizontalDivider()
+                        sortedCategories.forEach { c ->
                             DropdownMenuItem(
                                 text = { Text(c.name) }, 
                                 onClick = { 
@@ -1074,9 +1087,15 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                             onClick = { selectedVendorId = null; venExpanded = false },
                             modifier = Modifier.testTag("filter_ven_all")
                         )
+                        DropdownMenuItem(
+                            text = { Text("Manage Vendors...", color = MaterialTheme.colorScheme.primary) },
+                            onClick = { venExpanded = false; showVendorManageDialog = true },
+                            modifier = Modifier.testTag("filter_ven_manage_top")
+                        )
+                        HorizontalDivider()
                         vendorsForCategory.forEach { v ->
                             DropdownMenuItem(
-                                text = { Text(v.name) }, 
+                                text = { Text(if (v.isBusiness) "${v.name} (Business)" else v.name) }, 
                                 onClick = { selectedVendorId = v.remoteId; venExpanded = false },
                                 modifier = Modifier.testTag("filter_ven_${v.name}")
                             )
@@ -3715,7 +3734,9 @@ fun ExpenseDialog(
     onDismiss: () -> Unit,
     onSave: (String?, String?, String, String, String) -> Unit,
     onAddCategory: (String) -> Unit,
-    onAddVendor: (String) -> Unit
+    onAddVendor: (String, Boolean) -> Unit,
+    onManageCategories: () -> Unit = {},
+    onManageVendors: () -> Unit = {}
 ) {
     var selectedVendorId by remember { mutableStateOf(initialVendorId) }
     var selectedCategoryId by remember { mutableStateOf(initialCategoryId) }
@@ -3748,20 +3769,66 @@ fun ExpenseDialog(
     var showAddVenDialog by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
 
-    if (showAddCatDialog || showAddVenDialog) {
+    if (showAddCatDialog) {
         AlertDialog(
-            onDismissRequest = { showAddCatDialog = false; showAddVenDialog = false },
-            title = { Text(if (showAddCatDialog) "Add Category" else "Add Vendor") },
-            text = { OutlinedTextField(newName, { newName = it }, label = { Text("Name") }) },
+            onDismissRequest = { showAddCatDialog = false },
+            title = { Text("Add Category") },
+            text = { OutlinedTextField(newName, { newName = it }, label = { Text("Category Name") }) },
             confirmButton = {
                 Button(onClick = {
                     if (newName.isNotBlank()) {
-                        if (showAddCatDialog) onAddCategory(newName) else onAddVendor(newName)
-                        newName = ""; showAddCatDialog = false; showAddVenDialog = false
+                        onAddCategory(newName.trim())
+                        newName = ""
+                        showAddCatDialog = false
                     }
                 }) { Text("Add") }
             },
-            dismissButton = { TextButton(onClick = { showAddCatDialog = false; showAddVenDialog = false }) { Text("Cancel") } }
+            dismissButton = { TextButton(onClick = { showAddCatDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showAddVenDialog) {
+        var isBusinessVen by remember { mutableStateOf(true) }
+        AlertDialog(
+            onDismissRequest = { showAddVenDialog = false },
+            title = { Text("Add Vendor") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = newName,
+                        onValueChange = { newName = it },
+                        label = { Text("Vendor Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("input_vendor_name")
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { isBusinessVen = !isBusinessVen }
+                            .padding(vertical = 4.dp)
+                    ) {
+                        Checkbox(
+                            checked = isBusinessVen,
+                            onCheckedChange = { isBusinessVen = it },
+                            modifier = Modifier.testTag("checkbox_vendor_business")
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Business", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (newName.isNotBlank()) {
+                        onAddVendor(newName.trim(), isBusinessVen)
+                        newName = ""
+                        showAddVenDialog = false
+                    }
+                }) { Text("Add") }
+            },
+            dismissButton = { TextButton(onClick = { showAddVenDialog = false }) { Text("Cancel") } }
         )
     }
 
@@ -3782,32 +3849,56 @@ fun ExpenseDialog(
     AlertDialog(onDismissRequest = onDismiss, title = { Text("Expense Details") }, text = {
         Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
             // Vendor Dropdown
+            val sortedVendors = remember(vendors) {
+                vendors.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+            }
             Box(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                 OutlinedButton(onClick = { venExpanded = true }, modifier = Modifier.fillMaxWidth().testTag("btn_expense_vendor")) {
-                    Text(vendors.find { it.remoteId == selectedVendorId }?.name ?: "Select Vendor")
+                    val ven = vendors.find { it.remoteId == selectedVendorId }
+                    Text(ven?.let { if (it.isBusiness) "${it.name} (Business)" else it.name } ?: "Select Vendor")
                 }
                 DropdownMenu(expanded = venExpanded, onDismissRequest = { venExpanded = false }) {
-                    vendors.forEach { v ->
-                        DropdownMenuItem(text = { Text(v.name) }, onClick = { selectedVendorId = v.remoteId; venExpanded = false })
+                    DropdownMenuItem(text = { Text("+ Add New Vendor", color = MaterialTheme.colorScheme.primary) }, 
+                        onClick = { venExpanded = false; showAddVenDialog = true })
+                    DropdownMenuItem(text = { Text("Manage Vendors...", color = MaterialTheme.colorScheme.primary) }, 
+                        onClick = { venExpanded = false; onManageVendors() })
+                    HorizontalDivider()
+                    sortedVendors.forEach { v ->
+                        DropdownMenuItem(
+                            text = { Text(if (v.isBusiness) "${v.name} (Business)" else v.name) },
+                            onClick = { selectedVendorId = v.remoteId; venExpanded = false }
+                        )
                     }
                     HorizontalDivider()
                     DropdownMenuItem(text = { Text("+ Add New Vendor", color = MaterialTheme.colorScheme.primary) }, 
                         onClick = { venExpanded = false; showAddVenDialog = true })
+                    DropdownMenuItem(text = { Text("Manage Vendors...", color = MaterialTheme.colorScheme.primary) }, 
+                        onClick = { venExpanded = false; onManageVendors() })
                 }
             }
 
             // Category Dropdown
+            val sortedCategoriesInModal = remember(categories) {
+                categories.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+            }
             Box(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                 OutlinedButton(onClick = { catExpanded = true }, modifier = Modifier.fillMaxWidth().testTag("btn_expense_category")) {
                     Text(categories.find { it.remoteId == selectedCategoryId }?.name ?: "Select Category")
                 }
                 DropdownMenu(expanded = catExpanded, onDismissRequest = { catExpanded = false }) {
-                    categories.forEach { c ->
+                    DropdownMenuItem(text = { Text("+ Add New Category", color = MaterialTheme.colorScheme.primary) }, 
+                        onClick = { catExpanded = false; showAddCatDialog = true })
+                    DropdownMenuItem(text = { Text("Manage Categories...", color = MaterialTheme.colorScheme.primary) }, 
+                        onClick = { catExpanded = false; onManageCategories() })
+                    HorizontalDivider()
+                    sortedCategoriesInModal.forEach { c ->
                         DropdownMenuItem(text = { Text(c.name) }, onClick = { selectedCategoryId = c.remoteId; catExpanded = false })
                     }
                     HorizontalDivider()
                     DropdownMenuItem(text = { Text("+ Add New Category", color = MaterialTheme.colorScheme.primary) }, 
                         onClick = { catExpanded = false; showAddCatDialog = true })
+                    DropdownMenuItem(text = { Text("Manage Categories...", color = MaterialTheme.colorScheme.primary) }, 
+                        onClick = { catExpanded = false; onManageCategories() })
                 }
             }
 
@@ -4223,3 +4314,164 @@ fun ManageItemsDialog(
         }
     )
 }
+
+@Composable
+fun VendorEditDialog(
+    vendor: Vendor? = null,
+    onDismiss: () -> Unit,
+    onSave: (String, Boolean) -> Unit
+) {
+    var name by remember { mutableStateOf(vendor?.name ?: "") }
+    var isBusiness by remember { mutableStateOf(vendor?.isBusiness ?: true) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (vendor == null) "Add Vendor" else "Edit Vendor") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Vendor Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("input_vendor_name")
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { isBusiness = !isBusiness }
+                        .padding(vertical = 4.dp)
+                ) {
+                    Checkbox(
+                        checked = isBusiness,
+                        onCheckedChange = { isBusiness = it },
+                        modifier = Modifier.testTag("checkbox_vendor_business")
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Business Vendor", style = MaterialTheme.typography.bodyLarge)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (name.isNotBlank()) {
+                        onSave(name.trim(), isBusiness)
+                    }
+                },
+                modifier = Modifier.testTag("btn_save_vendor")
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.testTag("btn_cancel_vendor")) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+fun ManageVendorsDialog(
+    vendors: List<Vendor>,
+    onDismiss: () -> Unit,
+    onDelete: (String) -> Unit,
+    onSaveVendor: (id: String?, name: String, isBusiness: Boolean) -> Unit
+) {
+    var editingVendor by remember { mutableStateOf<Vendor?>(null) }
+    var showAddDialog by remember { mutableStateOf(false) }
+
+    if (showAddDialog || editingVendor != null) {
+        val target = editingVendor
+        VendorEditDialog(
+            vendor = target,
+            onDismiss = {
+                showAddDialog = false
+                editingVendor = null
+            },
+            onSave = { name, isBusiness ->
+                onSaveVendor(target?.remoteId, name, isBusiness)
+                showAddDialog = false
+                editingVendor = null
+            }
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Manage Vendors")
+                IconButton(
+                    onClick = { showAddDialog = true },
+                    modifier = Modifier.testTag("btn_manage_vendor_add")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "Add Vendor")
+                }
+            }
+        },
+        text = {
+            if (vendors.isEmpty()) {
+                Text("No vendors added yet.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                Box(modifier = Modifier.sizeIn(maxHeight = 400.dp)) {
+                    LazyColumn {
+                        items(vendors.size) { index ->
+                            val v = vendors[index]
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp)
+                                    .testTag("manage_row_${v.name}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = v.name,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    if (v.isBusiness) {
+                                        Text(
+                                            text = "Business",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                                Row {
+                                    IconButton(
+                                        onClick = { editingVendor = v },
+                                        modifier = Modifier.testTag("btn_manage_vendor_edit")
+                                    ) {
+                                        Icon(Icons.Default.Edit, contentDescription = "Edit Vendor", modifier = Modifier.size(20.dp))
+                                    }
+                                    IconButton(
+                                        onClick = { onDelete(v.remoteId) },
+                                        modifier = Modifier.testTag("btn_manage_vendor_delete")
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = "Delete Vendor",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            HorizontalDivider(thickness = 0.5.dp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("Close") }
+        }
+    )
+}
+
