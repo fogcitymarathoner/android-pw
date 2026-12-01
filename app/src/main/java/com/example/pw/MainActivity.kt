@@ -42,6 +42,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
+import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -112,21 +113,23 @@ class MainActivity : ComponentActivity() {
                     val initialUser = remember { try { Firebase.auth.currentUser } catch(e: Exception) { null } }
                     var currentUserUid by remember { mutableStateOf(initialUser?.uid) }
                     var currentUserEmail by remember { mutableStateOf(initialUser?.email) }
+                    var authStateResolved by remember { mutableStateOf(initialUser != null) }
 
                     DisposableEffect(Unit) {
                         val listener = FirebaseAuth.AuthStateListener { auth ->
                             val user = auth.currentUser
-                            if (user?.uid != currentUserUid) {
-                                currentUserUid = user?.uid
-                                currentUserEmail = user?.email
-                                if (user != null) {
-                                    navController.navigate("passwords") {
-                                        popUpTo(0) { inclusive = true }
-                                    }
-                                } else {
-                                    navController.navigate("auth") {
-                                        popUpTo(0) { inclusive = true }
-                                    }
+                            val authChanged = user?.uid != currentUserUid
+                            val wasResolved = authStateResolved
+                            currentUserUid = user?.uid
+                            currentUserEmail = user?.email
+                            authStateResolved = true
+
+                            // The first Firebase result determines the graph's start route.
+                            // Only navigate after that graph has been created.
+                            if (authChanged && wasResolved) {
+                                navController.navigate(if (user == null) "auth" else "passwords") {
+                                    popUpTo(navController.graph.findStartDestination().id) { inclusive = true }
+                                    launchSingleTop = true
                                 }
                             }
                         }
@@ -134,49 +137,56 @@ class MainActivity : ComponentActivity() {
                         onDispose { Firebase.auth.removeAuthStateListener(listener) }
                     }
 
-                    NavHost(
-                        navController = navController,
-                        startDestination = if (initialUser == null) "auth" else "passwords"
-                    ) {
-                        composable("auth") { 
-                            AuthScreen(onDebugLogin = { uid, email ->
-                                currentUserUid = uid
-                                currentUserEmail = email
-                                navController.navigate("passwords") {
-                                    popUpTo(0) { inclusive = true }
-                                }
-                            }) 
+                    if (!authStateResolved) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
                         }
-                        composable("passwords") {
-                            currentUserUid?.let { uid ->
-                                MainLayout(userId = uid, navController) { 
-                                    PasswordsScreen(userId = uid, userEmail = currentUserEmail ?: "", activity = this@MainActivity) 
+                    } else {
+                        NavHost(
+                            navController = navController,
+                            startDestination = if (currentUserUid == null) "auth" else "passwords"
+                        ) {
+                            composable("auth") {
+                                AuthScreen(onDebugLogin = { uid, email ->
+                                    currentUserUid = uid
+                                    currentUserEmail = email
+                                    navController.navigate("passwords") {
+                                        popUpTo(navController.graph.findStartDestination().id) { inclusive = true }
+                                        launchSingleTop = true
+                                    }
+                                })
+                            }
+                            composable("passwords") {
+                                currentUserUid?.let { uid ->
+                                    MainLayout(userId = uid, navController) {
+                                        PasswordsScreen(userId = uid, userEmail = currentUserEmail ?: "", activity = this@MainActivity)
+                                    }
                                 }
                             }
-                        }
-                        composable("expenses") {
-                            currentUserUid?.let { uid ->
-                                MainLayout(userId = uid, navController) { 
-                                    ExpensesScreen(userId = uid, userEmail = currentUserEmail ?: "") 
+                            composable("expenses") {
+                                currentUserUid?.let { uid ->
+                                    MainLayout(userId = uid, navController) {
+                                        ExpensesScreen(userId = uid, userEmail = currentUserEmail ?: "")
+                                    }
                                 }
                             }
-                        }
-                        composable("subscriptions") {
-                            currentUserUid?.let { uid ->
-                                MainLayout(userId = uid, navController) { 
-                                    SubscriptionsScreen(userId = uid, userEmail = currentUserEmail ?: "")
+                            composable("subscriptions") {
+                                currentUserUid?.let { uid ->
+                                    MainLayout(userId = uid, navController) {
+                                        SubscriptionsScreen(userId = uid, userEmail = currentUserEmail ?: "")
+                                    }
                                 }
                             }
-                        }
-                        composable("swim") {
-                            currentUserUid?.let { uid ->
-                                var hideBottomBar by remember { mutableStateOf(false) }
-                                MainLayout(userId = uid, navController, hideBottomBar = hideBottomBar) {
-                                    SwimScreen(
-                                        userId = uid,
-                                        userEmail = currentUserEmail ?: "",
-                                        onFullScreenFormChange = { hideBottomBar = it }
-                                    )
+                            composable("swim") {
+                                currentUserUid?.let { uid ->
+                                    var hideBottomBar by remember { mutableStateOf(false) }
+                                    MainLayout(userId = uid, navController, hideBottomBar = hideBottomBar) {
+                                        SwimScreen(
+                                            userId = uid,
+                                            userEmail = currentUserEmail ?: "",
+                                            onFullScreenFormChange = { hideBottomBar = it }
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -440,93 +450,52 @@ fun PasswordsScreen(userId: String, userEmail: String, activity: MainActivity) {
     val isMockUser = userId.startsWith("debug_")
 
     if (!isMockUser) {
-        DisposableEffect(Unit) {
-            val rootRef = Firebase.realtimeDbRef
-            rootRef.addListenerForSingleValueEvent(object : ValueEventListener {
+        DisposableEffect(userId) {
+            val ref = Firebase.realtimeDbRef.child("users").child(userId).child("passwords")
+            val listener = object : ValueEventListener {
                 override fun onDataChange(snapshot: DataSnapshot) {
-                    Log.e("PW_DB_INSPECT", "Root Snapshot exists: ${snapshot.exists()}, childrenCount: ${snapshot.childrenCount}")
-                    snapshot.children.forEach { child ->
-                        Log.e("PW_DB_INSPECT", "Root Child Key: '${child.key}', childrenCount: ${child.childrenCount}")
-                        if (child.hasChildren()) {
-                            child.children.take(10).forEach { subChild ->
-                                Log.e("PW_DB_INSPECT", "  SubChild Key: '${subChild.key}', val: ${subChild.value?.toString()?.take(100)}")
-                            }
+                    val syncedPasswords = snapshot.children.mapNotNull { child ->
+                        val vendor = child.child("vendor").value?.toString()
+                            ?: child.child("name").value?.toString()
+                            ?: child.child("title").value?.toString()
+                            ?: child.child("site").value?.toString()
+                            ?: ""
+                        val account = child.child("account").value?.toString()
+                            ?: child.child("username").value?.toString()
+                            ?: child.child("email").value?.toString()
+                            ?: child.child("user").value?.toString()
+                            ?: ""
+                        val password = child.child("pw").value?.toString()
+                            ?: child.child("password").value?.toString()
+                            ?: child.child("pass").value?.toString()
+                            ?: ""
+                        val memo = child.child("memo").value?.toString()
+                            ?: child.child("notes").value?.toString()
+                            ?: child.child("note").value?.toString()
+                            ?: ""
+
+                        if (vendor.isBlank() && password.isBlank() && account.isBlank()) {
+                            null
+                        } else {
+                            PwEntity(
+                                id = child.key ?: UUID.randomUUID().toString(),
+                                vendor = vendor,
+                                account = account,
+                                pw = password,
+                                memo = memo
+                            )
                         }
                     }
+                    passwords = syncedPasswords
                 }
+
                 override fun onCancelled(error: DatabaseError) {
-                    Log.e("PW_DB_INSPECT", "Root DB Read Cancelled: ${error.message}", error.toException())
-                }
-            })
-            onDispose {}
-        }
-
-        val userKeys = remember(userId, userEmail) {
-            val sanitized = userEmail.replace(".", "_").replace("#", "_").replace("$", "_").replace("[", "_").replace("]", "_")
-            val prefix = userEmail.substringBefore("@")
-            listOfNotNull(userId, sanitized, prefix).filter { it.isNotBlank() }.distinct()
-        }
-
-        DisposableEffect(userKeys) {
-            val listeners = mutableListOf<Pair<DatabaseReference, ValueEventListener>>()
-            val passwordMap = mutableMapOf<String, MutableMap<String, PwEntity>>()
-
-            userKeys.forEach { key ->
-                val refs = listOf(
-                    Firebase.realtimeDbRef.child("users").child(key).child("passwords"),
-                    Firebase.realtimeDbRef.child("passwords").child(key),
-                    Firebase.realtimeDbRef.child("users").child(key),
-                    Firebase.realtimeDbRef.child("passwords")
-                )
-
-                refs.forEach { ref ->
-                    val listener = object : ValueEventListener {
-                        override fun onDataChange(snapshot: DataSnapshot) {
-                            val pathKey = ref.toString()
-                            val pathMap = mutableMapOf<String, PwEntity>()
-                            for (child in snapshot.children) {
-                                val vendor = child.child("vendor").value?.toString() 
-                                    ?: child.child("name").value?.toString() 
-                                    ?: child.child("title").value?.toString() 
-                                    ?: child.child("site").value?.toString() 
-                                    ?: ""
-                                val account = child.child("account").value?.toString() 
-                                    ?: child.child("username").value?.toString() 
-                                    ?: child.child("email").value?.toString() 
-                                    ?: child.child("user").value?.toString() 
-                                    ?: ""
-                                val pw = child.child("pw").value?.toString() 
-                                    ?: child.child("password").value?.toString() 
-                                    ?: child.child("pass").value?.toString() 
-                                    ?: ""
-                                val memo = child.child("memo").value?.toString() 
-                                    ?: child.child("notes").value?.toString() 
-                                    ?: child.child("note").value?.toString() 
-                                    ?: ""
-                                
-                                if (vendor.isNotBlank() || pw.isNotBlank() || account.isNotBlank()) {
-                                    val childKey = child.key ?: UUID.randomUUID().toString()
-                                    pathMap[childKey] = PwEntity(id = childKey, vendor = vendor, account = account, pw = pw, memo = memo)
-                                }
-                            }
-                            passwordMap[pathKey] = pathMap
-                            val mergedList = passwordMap.values.flatMap { it.values }.distinctBy { it.id }
-                            scope.launch(Dispatchers.Main) {
-                                passwords = mergedList
-                            }
-                        }
-                        override fun onCancelled(error: DatabaseError) {
-                            Log.e("PW_SYNC", "Passwords listener cancelled: ${error.message}")
-                        }
-                    }
-                    ref.addValueEventListener(listener)
-                    listeners.add(ref to listener)
+                    Log.e("PW_SYNC", "Passwords listener cancelled: ${error.message}")
                 }
             }
+            ref.addValueEventListener(listener)
 
-            onDispose {
-                listeners.forEach { (ref, listener) -> ref.removeEventListener(listener) }
-            }
+            onDispose { ref.removeEventListener(listener) }
         }
     }
 
@@ -638,6 +607,7 @@ fun ExpensesScreen(userId: String, userEmail: String) {
     
     var selectedCategoryId by remember { mutableStateOf<String?>(null) }
     var selectedVendorId by remember { mutableStateOf<String?>(null) }
+    var showBusinessVendors by remember { mutableStateOf(true) }
     
     var searchQuery by remember { mutableStateOf("") }
     var showAddDialog by remember { mutableStateOf(false) }
@@ -762,18 +732,30 @@ fun ExpensesScreen(userId: String, userEmail: String) {
         }
     }
 
-    val filtered = remember(expensesWithDetails, selectedCategoryId, selectedVendorId, searchQuery) {
+    val businessTypeByVendorId = remember(vendors) {
+        vendors.associate { vendor -> vendor.remoteId to vendor.isBusiness }
+    }
+
+    val filtered = remember(
+        expensesWithDetails,
+        businessTypeByVendorId,
+        selectedCategoryId,
+        selectedVendorId,
+        searchQuery,
+        showBusinessVendors
+    ) {
         expensesWithDetails.filter { 
             (selectedCategoryId == null || it.expense.categoryId == selectedCategoryId) &&
             (selectedVendorId == null || it.expense.vendorId == selectedVendorId) &&
+            (it.expense.vendorId?.let { vendorId -> businessTypeByVendorId[vendorId] } == showBusinessVendors) &&
             (searchQuery.isBlank() || 
              (it.vendorName ?: "").contains(searchQuery, ignoreCase = true) || 
              (it.categoryName ?: "").contains(searchQuery, ignoreCase = true))
         }.sortedByDescending { it.expense.date }
     }
 
-    // Vendors filtered by selected category for the workflow
-    val vendorsForCategory = remember(vendors, selectedCategoryId, expensesWithDetails) {
+    // Vendors filtered by category and vendor type for the filter dropdown.
+    val vendorsForCategory = remember(vendors, selectedCategoryId, expensesWithDetails, showBusinessVendors) {
         val list = if (selectedCategoryId == null) vendors
         else {
             val vendorIdsInCategory = expensesWithDetails
@@ -782,7 +764,9 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                 .toSet()
             vendors.filter { it.remoteId in vendorIdsInCategory }
         }
-        list.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+        list
+            .filter { it.isBusiness == showBusinessVendors }
+            .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
     }
 
     val sortedCategories = remember(categories) {
@@ -1086,6 +1070,25 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                             text = { Text("All Vendors") }, 
                             onClick = { selectedVendorId = null; venExpanded = false },
                             modifier = Modifier.testTag("filter_ven_all")
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(if (showBusinessVendors) "Business vendors" else "Non-business vendors")
+                            },
+                            onClick = {
+                                showBusinessVendors = !showBusinessVendors
+                                selectedVendorId = null
+                            },
+                            trailingIcon = {
+                                Switch(
+                                    checked = showBusinessVendors,
+                                    // The menu row owns the click. A second switch callback can
+                                    // toggle the value twice and leave the vendor list unchanged.
+                                    onCheckedChange = null,
+                                    modifier = Modifier.testTag("switch_vendor_type")
+                                )
+                            },
+                            modifier = Modifier.testTag("filter_ven_type")
                         )
                         DropdownMenuItem(
                             text = { Text("Manage Vendors...", color = MaterialTheme.colorScheme.primary) },
