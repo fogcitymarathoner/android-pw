@@ -62,6 +62,18 @@ class SubscriptionDateTest {
     }
 
     @Test
+    fun testSubscription_RecordedState() {
+        val subDefault = Subscription(id = "1", name = "Netflix")
+        assertEquals(false, subDefault.isRecorded)
+
+        val subRecorded = Subscription(id = "2", name = "Spotify", isRecorded = true)
+        assertEquals(true, subRecorded.isRecorded)
+
+        val updated = subRecorded.copy(isRecorded = false)
+        assertEquals(false, updated.isRecorded)
+    }
+
+    @Test
     fun testGetOrdinal() {
         assertEquals("st", getOrdinal("1"))
         assertEquals("nd", getOrdinal("2"))

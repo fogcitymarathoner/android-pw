@@ -12,7 +12,8 @@ data class Expense(
     val amount: String = "",
     val date: String = "",
     val memo: String = "",
-    val userId: String = ""
+    val userId: String = "",
+    val isRecorded: Boolean = false
 )
 
 data class ExpenseWithDetails(

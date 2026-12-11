@@ -610,6 +610,8 @@ fun ExpensesScreen(userId: String, userEmail: String) {
     var showBusinessVendors by remember { mutableStateOf(true) }
     
     var searchQuery by remember { mutableStateOf("") }
+    var viewMode by remember { mutableStateOf("list") }
+    var selectedDateForModal by remember { mutableStateOf<Calendar?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showVendorManageDialog by remember { mutableStateOf(false) }
     var showCategoryManageDialog by remember { mutableStateOf(false) }
@@ -706,6 +708,13 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                                 val memo = child.child("memo").value?.toString() ?: ""
                                 val remoteCatId = child.child("remoteCategoryId").value?.toString() ?: child.child("categoryId").value?.toString()
                                 val remoteVendorId = child.child("remoteVendorId").value?.toString() ?: child.child("vendorId").value?.toString()
+                                val rawRecorded = child.child("isRecorded").value ?: child.child("recorded").value
+                                val isRecorded = when (rawRecorded) {
+                                    is Boolean -> rawRecorded
+                                    is Number -> rawRecorded.toInt() != 0
+                                    is String -> rawRecorded.equals("true", ignoreCase = true) || rawRecorded == "1"
+                                    else -> false
+                                }
 
                                 expensesToSync.add(Expense(
                                     remoteId = remoteId,
@@ -714,7 +723,8 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                                     amount = amount,
                                     date = date,
                                     memo = memo,
-                                    userId = userId
+                                    userId = userId,
+                                    isRecorded = isRecorded
                                 ))
                             }
                             if (expensesToSync.isNotEmpty()) expenseDao.insertAll(expensesToSync)
@@ -729,6 +739,18 @@ fun ExpensesScreen(userId: String, userEmail: String) {
 
         onDispose {
             listeners.forEach { (ref, listener) -> ref.removeEventListener(listener) }
+        }
+    }
+
+    val onToggleExpenseRecorded: (Expense) -> Unit = { exp ->
+        val updated = exp.copy(isRecorded = !exp.isRecorded)
+        scope.launch {
+            expenseDao.update(updated)
+            if (!isMockUser) {
+                updated.remoteId.let { rId ->
+                    fbExpensesRef.child(rId).child("isRecorded").setValue(updated.isRecorded)
+                }
+            }
         }
     }
 
@@ -754,8 +776,8 @@ fun ExpensesScreen(userId: String, userEmail: String) {
         }.sortedByDescending { it.expense.date }
     }
 
-    // Vendors filtered by category and vendor type for the filter dropdown.
-    val vendorsForCategory = remember(vendors, selectedCategoryId, expensesWithDetails, showBusinessVendors) {
+    // Vendors filtered by selected category for the workflow
+    val vendorsForCategory = remember(vendors, selectedCategoryId, expensesWithDetails) {
         val list = if (selectedCategoryId == null) vendors
         else {
             val vendorIdsInCategory = expensesWithDetails
@@ -764,9 +786,7 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                 .toSet()
             vendors.filter { it.remoteId in vendorIdsInCategory }
         }
-        list
-            .filter { it.isBusiness == showBusinessVendors }
-            .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+        list.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
     }
 
     val sortedCategories = remember(categories) {
@@ -780,7 +800,7 @@ fun ExpensesScreen(userId: String, userEmail: String) {
             categories = categories,
             vendors = vendors,
             onDismiss = { showAddDialog = false },
-            onSave = { vendorId, catId, a, d, m ->
+            onSave = { vendorId, catId, a, d, m, isRec ->
                 scope.launch {
                     val cat = categories.find { it.remoteId == catId }
                     val ven = vendors.find { it.remoteId == vendorId }
@@ -794,7 +814,8 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                         amount = a, 
                         date = d, 
                         memo = m, 
-                        userId = userId
+                        userId = userId,
+                        isRecorded = isRec
                     )
                     expenseDao.insert(expense)
                     
@@ -804,7 +825,8 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                             "date" to d,
                             "memo" to m,
                             "remoteCategoryId" to cat?.remoteId,
-                            "remoteVendorId" to ven?.remoteId
+                            "remoteVendorId" to ven?.remoteId,
+                            "isRecorded" to isRec
                         ))
                     }
                 }
@@ -905,14 +927,15 @@ fun ExpensesScreen(userId: String, userEmail: String) {
             initialAmount = item.expense.amount,
             initialDate = item.expense.date,
             initialMemo = item.expense.memo,
+            initialIsRecorded = item.expense.isRecorded,
             categories = categories,
             vendors = vendors,
             onDismiss = { entryToEdit = null },
-            onSave = { venId, catId, a, d, m ->
+            onSave = { venId, catId, a, d, m, isRec ->
                 scope.launch {
                     val cat = categories.find { it.remoteId == catId }
                     val ven = vendors.find { it.remoteId == venId }
-                    val updatedExpense = item.expense.copy(vendorId = venId, categoryId = catId, amount = a, date = d, memo = m)
+                    val updatedExpense = item.expense.copy(vendorId = venId, categoryId = catId, amount = a, date = d, memo = m, isRecorded = isRec)
                     expenseDao.update(updatedExpense)
                     
                     updatedExpense.remoteId?.let { rId ->
@@ -921,7 +944,8 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                             "date" to d,
                             "memo" to m,
                             "remoteCategoryId" to cat?.remoteId,
-                            "remoteVendorId" to ven?.remoteId
+                            "remoteVendorId" to ven?.remoteId,
+                            "isRecorded" to isRec
                         ))
                     }
                 }
@@ -967,6 +991,25 @@ fun ExpensesScreen(userId: String, userEmail: String) {
         )
     }
 
+    selectedDateForModal?.let { date ->
+        val dayExps = remember(filtered, date) { getExpensesForDate(filtered, date) }
+
+        DateExpensesModal(
+            date = date,
+            expenses = dayExps,
+            onEditItem = { 
+                selectedDateForModal = null
+                entryToEdit = it 
+            },
+            onDeleteItem = { 
+                selectedDateForModal = null
+                entryToDelete = it 
+            },
+            onToggleRecorded = onToggleExpenseRecorded,
+            onDismiss = { selectedDateForModal = null }
+        )
+    }
+
     Scaffold(
         floatingActionButton = {
             FloatingActionButton(
@@ -974,7 +1017,7 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                 containerColor = Color(0xFF4CAF50), 
                 contentColor = Color.White, 
                 shape = CircleShape,
-                modifier = Modifier.testTag("fab_add_exp")
+                modifier = Modifier.testTag("fab_add_expense")
             ) {
                 Icon(Icons.Default.Add, contentDescription = "Add Expense")
             }
@@ -997,6 +1040,51 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                         shape = CircleShape,
                         colors = OutlinedTextFieldDefaults.colors(unfocusedContainerColor = Color.Transparent)
                     )
+                }
+            }
+
+            // Control Bar: Personal/Business Switch on Left, List/Calendar View Mode Toggle on Right
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = if (showBusinessVendors) "Business Expenses" else "Personal Expenses",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Switch(
+                        checked = showBusinessVendors,
+                        onCheckedChange = { showBusinessVendors = it },
+                        modifier = Modifier.testTag("switch_vendor_type")
+                    )
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = { viewMode = "list" }, 
+                        modifier = Modifier
+                            .background(if (viewMode == "list") MaterialTheme.colorScheme.primaryContainer else Color.Transparent, CircleShape)
+                            .testTag("btn_exp_view_list")
+                    ) {
+                        Icon(Icons.Default.List, contentDescription = "List View")
+                    }
+                    IconButton(
+                        onClick = { viewMode = "calendar" },
+                        modifier = Modifier
+                            .background(if (viewMode == "calendar") MaterialTheme.colorScheme.primaryContainer else Color.Transparent, CircleShape)
+                            .testTag("btn_exp_view_calendar")
+                    ) {
+                        Icon(Icons.Default.DateRange, contentDescription = "Calendar View")
+                    }
                 }
             }
 
@@ -1028,12 +1116,6 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                             },
                             modifier = Modifier.testTag("filter_cat_all")
                         )
-                        DropdownMenuItem(
-                            text = { Text("Manage Categories...", color = MaterialTheme.colorScheme.primary) },
-                            onClick = { catExpanded = false; showCategoryManageDialog = true },
-                            modifier = Modifier.testTag("filter_cat_manage_top")
-                        )
-                        HorizontalDivider()
                         sortedCategories.forEach { c ->
                             DropdownMenuItem(
                                 text = { Text(c.name) }, 
@@ -1048,7 +1130,8 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                         HorizontalDivider()
                         DropdownMenuItem(
                             text = { Text("Manage Categories...", color = MaterialTheme.colorScheme.primary) },
-                            onClick = { catExpanded = false; showCategoryManageDialog = true }
+                            onClick = { catExpanded = false; showCategoryManageDialog = true },
+                            modifier = Modifier.testTag("filter_cat_manage")
                         )
                     }
                 }
@@ -1071,31 +1154,6 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                             onClick = { selectedVendorId = null; venExpanded = false },
                             modifier = Modifier.testTag("filter_ven_all")
                         )
-                        DropdownMenuItem(
-                            text = {
-                                Text(if (showBusinessVendors) "Business vendors" else "Non-business vendors")
-                            },
-                            onClick = {
-                                showBusinessVendors = !showBusinessVendors
-                                selectedVendorId = null
-                            },
-                            trailingIcon = {
-                                Switch(
-                                    checked = showBusinessVendors,
-                                    // The menu row owns the click. A second switch callback can
-                                    // toggle the value twice and leave the vendor list unchanged.
-                                    onCheckedChange = null,
-                                    modifier = Modifier.testTag("switch_vendor_type")
-                                )
-                            },
-                            modifier = Modifier.testTag("filter_ven_type")
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Manage Vendors...", color = MaterialTheme.colorScheme.primary) },
-                            onClick = { venExpanded = false; showVendorManageDialog = true },
-                            modifier = Modifier.testTag("filter_ven_manage_top")
-                        )
-                        HorizontalDivider()
                         vendorsForCategory.forEach { v ->
                             DropdownMenuItem(
                                 text = { Text(if (v.isBusiness) "${v.name} (Business)" else v.name) }, 
@@ -1106,25 +1164,42 @@ fun ExpensesScreen(userId: String, userEmail: String) {
                         HorizontalDivider()
                         DropdownMenuItem(
                             text = { Text("Manage Vendors...", color = MaterialTheme.colorScheme.primary) },
-                            onClick = { venExpanded = false; showVendorManageDialog = true }
+                            onClick = { venExpanded = false; showVendorManageDialog = true },
+                            modifier = Modifier.testTag("filter_ven_manage")
                         )
                     }
                 }
             }
 
-            // THE LIST (Logical Results Area - Maximum Space)
-            if (filtered.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("No matching expenses", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // RESULTS AREA (List or Calendar)
+            if (viewMode == "list") {
+                if (filtered.isEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("No matching expenses", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = 80.dp) // Space for FAB
+                    ) {
+                        items(filtered, key = { it.expense.remoteId }) { item ->
+                            ExpenseCard(
+                                item = item, 
+                                onEdit = { entryToEdit = item }, 
+                                onDelete = { entryToDelete = item.expense },
+                                onToggleRecorded = { exp -> onToggleExpenseRecorded(exp) }
+                            )
+                        }
+                    }
                 }
             } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 80.dp) // Space for FAB
-                ) {
-                    items(filtered, key = { it.expense.remoteId }) { item ->
-                        ExpenseCard(item, onEdit = { entryToEdit = item }, onDelete = { entryToDelete = item.expense })
-                    }
+                Box(modifier = Modifier.weight(1f)) {
+                    ExpenseCalendarView(
+                        expensesWithDetails = filtered,
+                        onViewItem = { entryToEdit = it },
+                        onSelectDate = { selectedDateForModal = it },
+                        onToggleRecorded = onToggleExpenseRecorded
+                    )
                 }
             }
         }
@@ -1205,10 +1280,21 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
                                     is String -> rawActive.equals("true", ignoreCase = true) || rawActive == "1"
                                     else -> true
                                 }
+                                val rawRecorded = child.child("isRecorded").value ?: child.child("recorded").value
+                                val isRecorded = when (rawRecorded) {
+                                    is Boolean -> rawRecorded
+                                    is Number -> rawRecorded.toInt() != 0
+                                    is String -> rawRecorded.equals("true", ignoreCase = true) || rawRecorded == "1"
+                                    else -> false
+                                }
 
                                 if (name.isNotBlank() || dueDate.isNotBlank() || amount.isNotBlank()) {
                                     val childKey = child.key ?: UUID.randomUUID().toString()
-                                    pathMap[childKey] = Subscription(id = childKey, name = name, account = account, amount = amount, dueDate = dueDate, period = period, month = month, calendarDate = calendarDate, memo = memo, isActive = isActive)
+                                    pathMap[childKey] = Subscription(
+                                        id = childKey, name = name, account = account, amount = amount,
+                                        dueDate = dueDate, period = period, month = month, calendarDate = calendarDate,
+                                        memo = memo, isActive = isActive, isRecorded = isRecorded
+                                    )
                                 }
                             }
                             subMap[pathKey] = pathMap
@@ -1234,6 +1320,17 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
 
     var selectedDateForModal by remember { mutableStateOf<Calendar?>(null) }
 
+    val onToggleRecorded: (Subscription) -> Unit = { sub ->
+        val updated = sub.copy(isRecorded = !sub.isRecorded)
+        if (isMockUser) {
+            subscriptions = subscriptions.map { if (it.id == sub.id) updated else it }
+        } else {
+            sub.id?.let { id ->
+                Firebase.realtimeDbRef.child("users").child(userId).child("subscriptions").child(id).setValue(updated)
+            }
+        }
+    }
+
     val filtered = remember(subscriptions, searchQuery, selectedPeriodFilter, showActiveFilter) {
         subscriptions
             .filter { 
@@ -1245,8 +1342,8 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
     }
 
     if (showAddDialog) {
-        SubscriptionDialog(onDismiss = { showAddDialog = false }, onSave = { n, a, am, d, p, mth, cd, m, active ->
-            val newSub = Subscription(id = UUID.randomUUID().toString(), name = n, account = a, amount = am, dueDate = d, period = p, month = mth, calendarDate = cd, memo = m, isActive = active)
+        SubscriptionDialog(onDismiss = { showAddDialog = false }, onSave = { n, a, am, d, p, mth, cd, m, active, recorded ->
+            val newSub = Subscription(id = UUID.randomUUID().toString(), name = n, account = a, amount = am, dueDate = d, period = p, month = mth, calendarDate = cd, memo = m, isActive = active, isRecorded = recorded)
             if (isMockUser) {
                 subscriptions = subscriptions + newSub
             } else {
@@ -1267,9 +1364,10 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
             initialCalendarDate = item.calendarDate,
             initialMemo = item.memo,
             initialIsActive = item.isActive,
+            initialIsRecorded = item.isRecorded,
             onDismiss = { entryToEdit = null }, 
-            onSave = { n, a, am, d, p, mth, cd, m, active ->
-                val updatedSub = Subscription(id = item.id, name = n, account = a, amount = am, dueDate = d, period = p, month = mth, calendarDate = cd, memo = m, isActive = active)
+            onSave = { n, a, am, d, p, mth, cd, m, active, recorded ->
+                val updatedSub = Subscription(id = item.id, name = n, account = a, amount = am, dueDate = d, period = p, month = mth, calendarDate = cd, memo = m, isActive = active, isRecorded = recorded)
                 if (isMockUser) {
                     subscriptions = subscriptions.map { if (it.id == item.id) updatedSub else it }
                 } else {
@@ -1329,6 +1427,7 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
                 selectedDateForModal = null
                 entryToDelete = it 
             },
+            onToggleRecorded = onToggleRecorded,
             onDismiss = { selectedDateForModal = null }
         )
     }
@@ -1440,7 +1539,8 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
                             item = item, 
                             onView = { entryToView = item },
                             onEdit = { entryToEdit = item }, 
-                            onDelete = { entryToDelete = item }
+                            onDelete = { entryToDelete = item },
+                            onToggleRecorded = onToggleRecorded
                         )
                     }
                 }
@@ -1449,7 +1549,8 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
                     SubscriptionCalendarView(
                         subscriptions = filtered,
                         onViewItem = { entryToView = it },
-                        onSelectDate = { selectedDateForModal = it }
+                        onSelectDate = { selectedDateForModal = it },
+                        onToggleRecorded = onToggleRecorded
                     )
                 }
             }
@@ -1492,6 +1593,7 @@ fun DateSubscriptionsModal(
     onViewItem: (Subscription) -> Unit,
     onEditItem: (Subscription) -> Unit,
     onDeleteItem: (Subscription) -> Unit,
+    onToggleRecorded: (Subscription) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val currentLocale = remember { Locale.getDefault() }
@@ -1518,7 +1620,8 @@ fun DateSubscriptionsModal(
                             item = item,
                             onView = { onViewItem(item) },
                             onEdit = { onEditItem(item) },
-                            onDelete = { onDeleteItem(item) }
+                            onDelete = { onDeleteItem(item) },
+                            onToggleRecorded = onToggleRecorded
                         )
                     }
                 }
@@ -1537,7 +1640,8 @@ fun DateSubscriptionsModal(
 fun SubscriptionCalendarView(
     subscriptions: List<Subscription>, 
     onViewItem: (Subscription) -> Unit,
-    onSelectDate: (Calendar) -> Unit
+    onSelectDate: (Calendar) -> Unit,
+    onToggleRecorded: (Subscription) -> Unit = {}
 ) {
     var calendarState by remember { mutableStateOf(Calendar.getInstance()) }
     var calendarMode by remember { mutableStateOf("month") } // "month", "week", "day"
@@ -1721,22 +1825,41 @@ fun SubscriptionCalendarView(
                                         }
 
                                         daySubs.take(2).forEach { sub ->
+                                            val isRed = sub.isRecorded
                                             Surface(
-                                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                                color = if (isRed) RecordedCalendarColor else MaterialTheme.colorScheme.secondaryContainer,
                                                 shape = RoundedCornerShape(2.dp),
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .padding(vertical = 1.dp)
                                                     .clickable { onViewItem(sub) }
                                             ) {
-                                                Text(
-                                                    text = sub.name, 
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.padding(1.dp),
-                                                    fontSize = 8.sp
-                                                )
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 2.dp, vertical = 1.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.SpaceBetween
+                                                ) {
+                                                    Text(
+                                                        text = sub.name, 
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        fontSize = 8.sp,
+                                                        color = if (isRed) Color.White else MaterialTheme.colorScheme.onSecondaryContainer,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    IconButton(
+                                                        onClick = { onToggleRecorded(sub) },
+                                                        modifier = Modifier.size(12.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = if (isRed) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                                            contentDescription = "Toggle Recorded",
+                                                            tint = if (isRed) Color.White else MaterialTheme.colorScheme.primary,
+                                                            modifier = Modifier.size(10.dp)
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1802,27 +1925,46 @@ fun SubscriptionCalendarView(
                                 modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                             ) {
                                 daySubs.forEach { sub ->
+                                    val isRed = sub.isRecorded
                                     Card(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .padding(vertical = 2.dp)
                                             .clickable { onViewItem(sub) },
-                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = if (isRed) RecordedCalendarColor else MaterialTheme.colorScheme.secondaryContainer,
+                                            contentColor = if (isRed) Color.White else MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
                                     ) {
-                                        Column(modifier = Modifier.padding(4.dp)) {
-                                            Text(
-                                                text = sub.name,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.Bold,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                fontSize = 9.sp
-                                            )
-                                            Text(
-                                                text = sub.amount,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontSize = 8.sp,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        Row(
+                                            modifier = Modifier.padding(4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = sub.name,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    fontSize = 9.sp
+                                                )
+                                                Text(
+                                                    text = sub.amount,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontSize = 8.sp,
+                                                    color = if (isRed) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            Checkbox(
+                                                checked = isRed,
+                                                onCheckedChange = { onToggleRecorded(sub) },
+                                                modifier = Modifier.size(16.dp).testTag("checkbox_sub_cal_${sub.name}"),
+                                                colors = CheckboxDefaults.colors(
+                                                    checkedColor = Color.White,
+                                                    checkmarkColor = RecordedCalendarColor
+                                                )
                                             )
                                         }
                                     }
@@ -1848,12 +1990,17 @@ fun SubscriptionCalendarView(
                         }
                     } else {
                         daySubs.forEach { sub ->
+                            val isRed = sub.isRecorded
                             Card(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(vertical = 6.dp)
                                     .clickable { onViewItem(sub) }
-                                    .testTag("day_view_item_${sub.name}")
+                                    .testTag("day_view_item_${sub.name}"),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = if (isRed) RecordedCalendarColor else MaterialTheme.colorScheme.surfaceVariant,
+                                    contentColor = if (isRed) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(16.dp),
@@ -1861,22 +2008,51 @@ fun SubscriptionCalendarView(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(text = sub.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(text = sub.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                            if (isRed) {
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Surface(
+                                                    color = Color.White,
+                                                    shape = RoundedCornerShape(12.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "RECORDED",
+                                                        color = RecordedCalendarColor,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                        fontSize = 9.sp
+                                                    )
+                                                }
+                                            }
+                                        }
                                         if (sub.account.isNotBlank()) {
-                                            Text(text = "Account: ${sub.account}", style = MaterialTheme.typography.bodySmall)
+                                            Text(text = "Account: ${sub.account}", style = MaterialTheme.typography.bodySmall, color = if (isRed) Color.White.copy(alpha = 0.9f) else MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
                                         Text(
                                             text = "${sub.amount} • Due: ${sub.dueDate} (${sub.period.replace("_", " ").uppercase()})", 
                                             style = MaterialTheme.typography.bodyMedium,
                                             fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.primary
+                                            color = if (isRed) Color.White else MaterialTheme.colorScheme.primary
                                         )
                                         if (sub.memo.isNotBlank()) {
                                             Spacer(modifier = Modifier.height(4.dp))
-                                            Text(text = "Memo: ${sub.memo}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            Text(text = "Memo: ${sub.memo}", style = MaterialTheme.typography.bodySmall, color = if (isRed) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
                                     }
-                                    Icon(Icons.Default.ChevronRight, contentDescription = "View Details")
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Checkbox(
+                                            checked = isRed,
+                                            onCheckedChange = { onToggleRecorded(sub) },
+                                            modifier = Modifier.testTag("checkbox_sub_day_${sub.name}"),
+                                            colors = CheckboxDefaults.colors(
+                                                checkedColor = if (isRed) Color.White else MaterialTheme.colorScheme.primary,
+                                                checkmarkColor = if (isRed) RecordedCalendarColor else Color.White
+                                            )
+                                        )
+                                        Icon(Icons.Default.ChevronRight, contentDescription = "View Details", tint = if (isRed) Color.White else MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
                                 }
                             }
                         }
@@ -1946,20 +2122,60 @@ fun PasswordCard(item: PwEntity, onCopy: () -> Unit, onView: () -> Unit, onEdit:
 }
 
 @Composable
-fun ExpenseCard(item: ExpenseWithDetails, onEdit: () -> Unit, onDelete: () -> Unit) {
-    Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).testTag("expense_card_${item.vendorName ?: "Unknown"}")) {
+fun ExpenseCard(
+    item: ExpenseWithDetails,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+    onToggleRecorded: ((Expense) -> Unit)? = null
+) {
+    val isRed = item.expense.isRecorded
+    val vendorLabel = item.vendorName ?: "Unknown"
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).testTag("expense_card_$vendorLabel"),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isRed) RecordedCalendarColor else MaterialTheme.colorScheme.surface,
+            contentColor = if (isRed) Color.White else MaterialTheme.colorScheme.onSurface
+        )
+    ) {
         Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(text = item.vendorName ?: "Unknown Vendor", style = MaterialTheme.typography.titleLarge)
-                Text(text = "${item.categoryName ?: "No Category"} • ${formatPrice(item.expense.amount)}", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    text = "${item.categoryName ?: "No Category"} • ${formatPrice(item.expense.amount)}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (isRed) Color.White.copy(alpha = 0.9f) else MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 if (item.expense.memo.isNotBlank()) {
-                    Text(text = item.expense.memo, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        text = item.expense.memo,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isRed) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
-                Text(text = item.expense.date, style = MaterialTheme.typography.bodySmall)
+                Text(
+                    text = item.expense.date,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isRed) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
-            Row {
-                IconButton(onClick = onEdit, modifier = Modifier.testTag("btn_edit_exp")) { Icon(Icons.Default.Edit, null) }
-                IconButton(onClick = onDelete, modifier = Modifier.testTag("btn_delete_exp")) { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (onToggleRecorded != null) {
+                    Checkbox(
+                        checked = isRed,
+                        onCheckedChange = { onToggleRecorded(item.expense) },
+                        modifier = Modifier.testTag("checkbox_exp_recorded"),
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = if (isRed) Color.White else MaterialTheme.colorScheme.primary,
+                            checkmarkColor = if (isRed) RecordedCalendarColor else Color.White
+                        )
+                    )
+                }
+                IconButton(onClick = onEdit, modifier = Modifier.testTag("btn_edit_exp")) {
+                    Icon(Icons.Default.Edit, null, tint = if (isRed) Color.White else MaterialTheme.colorScheme.onSurface)
+                }
+                IconButton(onClick = onDelete, modifier = Modifier.testTag("btn_delete_exp")) {
+                    Icon(Icons.Default.Delete, null, tint = if (isRed) Color.White else MaterialTheme.colorScheme.error)
+                }
             }
         }
     }
@@ -3603,24 +3819,80 @@ fun SwimSetEditForm(
 }
 
 @Composable
-fun SubscriptionCard(item: Subscription, onView: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
-    Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).testTag("sub_card_${item.name}")) {
-        Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+fun SubscriptionCard(
+    item: Subscription,
+    onView: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+    onToggleRecorded: ((Subscription) -> Unit)? = null
+) {
+    val isRed = item.isRecorded
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).testTag("sub_card_${item.name}"),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isRed) RecordedCalendarColor else MaterialTheme.colorScheme.surface,
+            contentColor = if (isRed) Color.White else MaterialTheme.colorScheme.onSurface
+        )
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(text = item.name, style = MaterialTheme.typography.titleLarge)
-                Text(text = "${item.amount} • Due: ${item.dueDate} (${item.period.uppercase()})", style = MaterialTheme.typography.bodyMedium)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(text = item.name, style = MaterialTheme.typography.titleLarge)
+                    if (isRed) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            color = Color.White,
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text(
+                                text = "RECORDED",
+                                color = RecordedCalendarColor,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                fontSize = 9.sp
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = "${item.amount} • Due: ${item.dueDate} (${item.period.uppercase()})",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (isRed) Color.White.copy(alpha = 0.9f) else MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 if (item.month.isNotBlank() || item.calendarDate.isNotBlank()) {
                     Text(
-                        text = "Month: ${item.month.ifBlank { "-" }} • Cal: ${item.calendarDate.ifBlank { "-" }}", 
-                        style = MaterialTheme.typography.bodySmall, 
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = "Month: ${item.month.ifBlank { "-" }} • Cal: ${item.calendarDate.ifBlank { "-" }}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isRed) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onView, modifier = Modifier.testTag("btn_view_sub")) { Icon(Icons.Default.Visibility, null) }
-                IconButton(onClick = onEdit, modifier = Modifier.testTag("btn_edit_sub")) { Icon(Icons.Default.Edit, null) }
-                IconButton(onClick = onDelete, modifier = Modifier.testTag("btn_delete_sub")) { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) }
+                if (onToggleRecorded != null) {
+                    Checkbox(
+                        checked = item.isRecorded,
+                        onCheckedChange = { onToggleRecorded(item) },
+                        modifier = Modifier.testTag("checkbox_sub_recorded"),
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = if (isRed) Color.White else MaterialTheme.colorScheme.primary,
+                            checkmarkColor = if (isRed) RecordedCalendarColor else Color.White
+                        )
+                    )
+                }
+                IconButton(onClick = onView, modifier = Modifier.testTag("btn_view_sub")) {
+                    Icon(Icons.Default.Visibility, null, tint = if (isRed) Color.White else MaterialTheme.colorScheme.onSurface)
+                }
+                IconButton(onClick = onEdit, modifier = Modifier.testTag("btn_edit_sub")) {
+                    Icon(Icons.Default.Edit, null, tint = if (isRed) Color.White else MaterialTheme.colorScheme.onSurface)
+                }
+                IconButton(onClick = onDelete, modifier = Modifier.testTag("btn_delete_sub")) {
+                    Icon(Icons.Default.Delete, null, tint = if (isRed) Color.White else MaterialTheme.colorScheme.error)
+                }
             }
         }
     }
@@ -3732,10 +4004,11 @@ fun ExpenseDialog(
     initialAmount: String = "",
     initialDate: String = "",
     initialMemo: String = "",
+    initialIsRecorded: Boolean = false,
     categories: List<Category>,
     vendors: List<Vendor>,
     onDismiss: () -> Unit,
-    onSave: (String?, String?, String, String, String) -> Unit,
+    onSave: (String?, String?, String, String, String, Boolean) -> Unit,
     onAddCategory: (String) -> Unit,
     onAddVendor: (String, Boolean) -> Unit,
     onManageCategories: () -> Unit = {},
@@ -3745,6 +4018,7 @@ fun ExpenseDialog(
     var selectedCategoryId by remember { mutableStateOf(initialCategoryId) }
     var amount by remember { mutableStateOf(initialAmount) }
     var memo by remember { mutableStateOf(initialMemo) }
+    var isRecorded by remember { mutableStateOf(initialIsRecorded) }
     
     // Date Picker State
     var showDatePicker by remember { mutableStateOf(false) }
@@ -3925,11 +4199,25 @@ fun ExpenseDialog(
                 label = { Text("Memo") }, 
                 modifier = Modifier.fillMaxWidth().testTag("input_expense_memo")
             )
+
+            // Recorded Checkbox
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Recorded", style = MaterialTheme.typography.bodyLarge)
+                Checkbox(
+                    checked = isRecorded,
+                    onCheckedChange = { isRecorded = it },
+                    modifier = Modifier.testTag("checkbox_expense_dialog_recorded")
+                )
+            }
         }
     }, 
     confirmButton = {
         Button(
-            onClick = { onSave(selectedVendorId, selectedCategoryId, amount, formattedDate, memo) },
+            onClick = { onSave(selectedVendorId, selectedCategoryId, amount, formattedDate, memo, isRecorded) },
             modifier = Modifier.testTag("btn_save_expense")
         ) { Text("Save") }
     }, 
@@ -3950,8 +4238,9 @@ fun SubscriptionDialog(
     initialCalendarDate: String = "",
     initialMemo: String = "", 
     initialIsActive: Boolean = true,
+    initialIsRecorded: Boolean = false,
     onDismiss: () -> Unit, 
-    onSave: (String, String, String, String, String, String, String, String, Boolean) -> Unit
+    onSave: (String, String, String, String, String, String, String, String, Boolean, Boolean) -> Unit
 ) {
     var n by remember { mutableStateOf(initialName) }
     var a by remember { mutableStateOf(initialAccount) }
@@ -3960,6 +4249,7 @@ fun SubscriptionDialog(
     var mth by remember { mutableStateOf(initialMonth.ifEmpty { "January" }) }
     var m by remember { mutableStateOf(initialMemo) }
     var isActive by remember { mutableStateOf(initialIsActive) }
+    var isRecorded by remember { mutableStateOf(initialIsRecorded) }
 
     val months = listOf("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
     
@@ -4133,13 +4423,27 @@ fun SubscriptionDialog(
                     modifier = Modifier.testTag("switch_sub_dialog_active")
                 )
             }
+
+            // Recorded state checkbox
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Recorded", style = MaterialTheme.typography.bodyLarge)
+                Checkbox(
+                    checked = isRecorded,
+                    onCheckedChange = { isRecorded = it },
+                    modifier = Modifier.testTag("checkbox_sub_dialog_recorded")
+                )
+            }
         }
     }, 
     confirmButton = { 
         Button(
             onClick = { 
                 val finalDueDate = if (p == "annual" || p == "every two months") "$selectedDueMonth ${selectedDueDay}${getOrdinal(selectedDueDay)}" else "${selectedDueDay}${getOrdinal(selectedDueDay)}"
-                onSave(n, a, am, finalDueDate, p, mth, formattedCD, m, isActive)
+                onSave(n, a, am, finalDueDate, p, mth, formattedCD, m, isActive, isRecorded)
             },
             modifier = Modifier.testTag("btn_save_sub")
         ) { Text("Save") } 
@@ -4165,6 +4469,7 @@ fun ViewSubscriptionDialog(item: Subscription, onDismiss: () -> Unit) {
                 if (item.month.isNotBlank()) Text("Month: ${item.month}", style = MaterialTheme.typography.bodyLarge)
                 if (item.calendarDate.isNotBlank()) Text("Calendar: ${item.calendarDate}", style = MaterialTheme.typography.bodyLarge)
                 Text("Status: ${if (item.isActive) "Active" else "Inactive"}", style = MaterialTheme.typography.bodyLarge)
+                Text("Recorded: ${if (item.isRecorded) "Yes" else "No"}", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
                 if (item.memo.isNotBlank()) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text("Memo: ${item.memo}", style = MaterialTheme.typography.bodyMedium)

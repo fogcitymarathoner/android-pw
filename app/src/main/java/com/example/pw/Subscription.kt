@@ -10,7 +10,8 @@ data class Subscription(
     val month: String = "",     // Month dropdown selection
     val calendarDate: String = "", // Full date from calendar grid
     val memo: String = "",
-    val isActive: Boolean = true
+    val isActive: Boolean = true,
+    val isRecorded: Boolean = false
 )
 
 fun getOrdinal(n: String): String {
