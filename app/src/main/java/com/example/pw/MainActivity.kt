@@ -17,6 +17,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -28,12 +30,15 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -450,52 +455,73 @@ fun PasswordsScreen(userId: String, userEmail: String, activity: MainActivity) {
     val isMockUser = userId.startsWith("debug_")
 
     if (!isMockUser) {
-        DisposableEffect(userId) {
-            val ref = Firebase.realtimeDbRef.child("users").child(userId).child("passwords")
-            val listener = object : ValueEventListener {
-                override fun onDataChange(snapshot: DataSnapshot) {
-                    val syncedPasswords = snapshot.children.mapNotNull { child ->
-                        val vendor = child.child("vendor").value?.toString()
-                            ?: child.child("name").value?.toString()
-                            ?: child.child("title").value?.toString()
-                            ?: child.child("site").value?.toString()
-                            ?: ""
-                        val account = child.child("account").value?.toString()
-                            ?: child.child("username").value?.toString()
-                            ?: child.child("email").value?.toString()
-                            ?: child.child("user").value?.toString()
-                            ?: ""
-                        val password = child.child("pw").value?.toString()
-                            ?: child.child("password").value?.toString()
-                            ?: child.child("pass").value?.toString()
-                            ?: ""
-                        val memo = child.child("memo").value?.toString()
-                            ?: child.child("notes").value?.toString()
-                            ?: child.child("note").value?.toString()
-                            ?: ""
+        val userKeys = remember(userId, userEmail) {
+            val sanitized = userEmail.replace(".", "_").replace("#", "_").replace("$", "_").replace("[", "_").replace("]", "_")
+            val prefix = userEmail.substringBefore("@")
+            listOfNotNull(userId, sanitized, prefix).filter { it.isNotBlank() }.distinct()
+        }
 
-                        if (vendor.isBlank() && password.isBlank() && account.isBlank()) {
-                            null
-                        } else {
-                            PwEntity(
-                                id = child.key ?: UUID.randomUUID().toString(),
-                                vendor = vendor,
-                                account = account,
-                                pw = password,
-                                memo = memo
-                            )
+        DisposableEffect(userKeys) {
+            val listeners = mutableListOf<Pair<DatabaseReference, ValueEventListener>>()
+            val pwMap = mutableMapOf<String, MutableMap<String, PwEntity>>()
+
+            userKeys.forEach { key ->
+                val refs = listOf(
+                    Firebase.realtimeDbRef.child("users").child(key).child("passwords"),
+                    Firebase.realtimeDbRef.child("passwords").child(key),
+                    Firebase.realtimeDbRef.child("users").child(key)
+                )
+
+                refs.forEach { ref ->
+                    val listener = object : ValueEventListener {
+                        override fun onDataChange(snapshot: DataSnapshot) {
+                            val mapForRef = mutableMapOf<String, PwEntity>()
+                            val children = if (snapshot.hasChild("passwords")) snapshot.child("passwords").children else snapshot.children
+                            children.forEach { child ->
+                                val vendor = child.child("vendor").value?.toString()
+                                    ?: child.child("name").value?.toString()
+                                    ?: child.child("title").value?.toString()
+                                    ?: child.child("site").value?.toString()
+                                    ?: ""
+                                val account = child.child("account").value?.toString()
+                                    ?: child.child("username").value?.toString()
+                                    ?: child.child("email").value?.toString()
+                                    ?: child.child("user").value?.toString()
+                                    ?: ""
+                                val password = child.child("pw").value?.toString()
+                                    ?: child.child("password").value?.toString()
+                                    ?: child.child("pass").value?.toString()
+                                    ?: ""
+                                val memo = child.child("memo").value?.toString()
+                                    ?: child.child("notes").value?.toString()
+                                    ?: child.child("note").value?.toString()
+                                    ?: ""
+
+                                if (vendor.isNotBlank() || password.isNotBlank() || account.isNotBlank()) {
+                                    val id = child.key ?: UUID.randomUUID().toString()
+                                    mapForRef[id] = PwEntity(
+                                        id = id,
+                                        vendor = vendor,
+                                        account = account,
+                                        pw = password,
+                                        memo = memo
+                                    )
+                                }
+                            }
+                            pwMap[ref.toString()] = mapForRef
+                            passwords = pwMap.values.flatMap { it.values }.distinctBy { it.id }
+                        }
+
+                        override fun onCancelled(error: DatabaseError) {
+                            Log.e("PW_SYNC", "Passwords listener cancelled: ${error.message}")
                         }
                     }
-                    passwords = syncedPasswords
-                }
-
-                override fun onCancelled(error: DatabaseError) {
-                    Log.e("PW_SYNC", "Passwords listener cancelled: ${error.message}")
+                    ref.addValueEventListener(listener)
+                    listeners.add(ref to listener)
                 }
             }
-            ref.addValueEventListener(listener)
 
-            onDispose { ref.removeEventListener(listener) }
+            onDispose { listeners.forEach { (ref, listener) -> ref.removeEventListener(listener) } }
         }
     }
 
@@ -504,24 +530,44 @@ fun PasswordsScreen(userId: String, userEmail: String, activity: MainActivity) {
     }
 
     if (showAddDialog) {
-        EntryDialog(title = "Add Password", onDismiss = { showAddDialog = false }, onSave = { v, a, p, m ->
-            if (isMockUser) {
-                passwords = passwords + PwEntity(id = UUID.randomUUID().toString(), vendor = v, account = a, pw = p, memo = m)
-            } else {
-                Firebase.realtimeDbRef.child("users").child(userId).child("passwords").push().setValue(PwEntity(vendor = v, account = a, pw = p, memo = m))
+        EntryDialog(
+            title = "Add Password",
+            existingRecords = passwords,
+            userEmail = userEmail,
+            onDismiss = { showAddDialog = false },
+            onSave = { v, a, p, m ->
+                if (isMockUser) {
+                    passwords = passwords + PwEntity(id = UUID.randomUUID().toString(), vendor = v, account = a, pw = p, memo = m)
+                } else {
+                    val newRef = Firebase.realtimeDbRef.child("users").child(userId).child("passwords").push()
+                    val newKey = newRef.key ?: UUID.randomUUID().toString()
+                    val newEntity = PwEntity(id = newKey, vendor = v, account = a, pw = p, memo = m)
+                    newRef.setValue(newEntity)
+                    Firebase.realtimeDbRef.child("passwords").child(userId).child(newKey).setValue(newEntity)
+                }
+                showAddDialog = false
             }
-            showAddDialog = false
-        })
+        )
     }
 
     entryToEdit?.let { entity ->
-        EntryDialog(title = "Edit Password", initialVendor = entity.vendor, initialAccount = entity.account, initialPassword = entity.pw, initialMemo = entity.memo,
-            onDismiss = { entryToEdit = null }, onSave = { v, a, p, m ->
+        EntryDialog(
+            title = "Edit Password",
+            initialVendor = entity.vendor,
+            initialAccount = entity.account,
+            initialPassword = entity.pw,
+            initialMemo = entity.memo,
+            existingRecords = passwords,
+            userEmail = userEmail,
+            onDismiss = { entryToEdit = null },
+            onSave = { v, a, p, m ->
                 if (isMockUser) {
                     passwords = passwords.map { if (it.id == entity.id) it.copy(vendor = v, account = a, pw = p, memo = m) else it }
                 } else {
                     entity.id?.let { id ->
-                        Firebase.realtimeDbRef.child("users").child(userId).child("passwords").child(id).setValue(PwEntity(vendor = v, account = a, pw = p, memo = m))
+                        val updated = PwEntity(id = id, vendor = v, account = a, pw = p, memo = m)
+                        Firebase.realtimeDbRef.child("users").child(userId).child("passwords").child(id).setValue(updated)
+                        Firebase.realtimeDbRef.child("passwords").child(userId).child(id).setValue(updated)
                     }
                 }
                 entryToEdit = null
@@ -3899,7 +3945,17 @@ fun SubscriptionCard(
 }
 
 @Composable
-fun EntryDialog(title: String, initialVendor: String = "", initialAccount: String = "", initialPassword: String = "", initialMemo: String = "", onDismiss: () -> Unit, onSave: (String, String, String, String) -> Unit) {
+fun EntryDialog(
+    title: String,
+    initialVendor: String = "",
+    initialAccount: String = "",
+    initialPassword: String = "",
+    initialMemo: String = "",
+    existingRecords: List<PwEntity> = emptyList(),
+    userEmail: String = "",
+    onDismiss: () -> Unit,
+    onSave: (String, String, String, String) -> Unit
+) {
     var vendor by remember { mutableStateOf(initialVendor) }
     var account by remember { mutableStateOf(initialAccount) }
     var password by remember { mutableStateOf(initialPassword) }
@@ -3907,7 +3963,13 @@ fun EntryDialog(title: String, initialVendor: String = "", initialAccount: Strin
     var originalPassword by remember { mutableStateOf(initialPassword) }
     var selectedPasswordLength by remember { mutableStateOf(12) }
 
+    var showAccountSuggestions by remember { mutableStateOf(false) }
+    val accountSuggestions = remember(existingRecords, account, userEmail) {
+        getAccountSuggestions(existingRecords, account, defaultAccount = userEmail)
+    }
+
     val clipboardManager = LocalClipboardManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val context = LocalContext.current
     AlertDialog(onDismissRequest = onDismiss, title = { Text(title) }, text = {
         Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
@@ -3918,12 +3980,85 @@ fun EntryDialog(title: String, initialVendor: String = "", initialAccount: Strin
                 modifier = Modifier.fillMaxWidth().testTag("input_vendor")
             )
             Spacer(modifier = Modifier.height(8.dp))
-            OutlinedTextField(
-                value = account, 
-                onValueChange = { account = it }, 
-                label = { Text("Account") }, 
-                modifier = Modifier.fillMaxWidth().testTag("input_account")
-            )
+
+            Column(modifier = Modifier.fillMaxWidth()) {
+                OutlinedTextField(
+                    value = account,
+                    onValueChange = {
+                        account = it
+                        showAccountSuggestions = true
+                    },
+                    label = { Text("Account") },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = {
+                        accountSuggestions.firstOrNull()?.let { account = it }
+                        showAccountSuggestions = false
+                        keyboardController?.hide()
+                    }),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("input_account")
+                        .onFocusChanged { focusState ->
+                            if (focusState.isFocused) showAccountSuggestions = true
+                        }
+                )
+
+                if (showAccountSuggestions && accountSuggestions.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("account_suggestions_card"),
+                        shape = RoundedCornerShape(8.dp),
+                        tonalElevation = 4.dp,
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp)) {
+                            Text(
+                                text = "Suggested Accounts",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(bottom = 4.dp)
+                            )
+                            accountSuggestions.forEach { suggestion ->
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 2.dp)
+                                        .clickable {
+                                            account = suggestion
+                                            showAccountSuggestions = false
+                                            keyboardController?.hide()
+                                        }
+                                        .testTag("suggestion_$suggestion"),
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = if (account == suggestion) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Person,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = suggestion,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (account == suggestion) FontWeight.Bold else FontWeight.Medium
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(8.dp))
             OutlinedTextField(
                 value = memo, 
