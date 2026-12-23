@@ -36,7 +36,8 @@ android {
     buildTypes {
         debug {
             enableUnitTestCoverage = true
-            enableAndroidTestCoverage = true
+            enableAndroidTestCoverage = providers.gradleProperty("androidTestCoverage")
+                .map { it.toBoolean() }.orElse(false).get()
         }
         release {
             isMinifyEnabled = false

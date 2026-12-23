@@ -1,5 +1,9 @@
 package com.example.pw
 
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.util.Locale
+
 data class Subscription(
     val id: String? = null,
     val name: String = "",
@@ -11,7 +15,48 @@ data class Subscription(
     val calendarDate: String = "", // Full date from calendar grid
     val memo: String = "",
     val isActive: Boolean = true,
-    val isRecorded: Boolean = false
+    val payments: Map<String, SubscriptionPaymentRecord> = emptyMap()
+)
+
+const val UNASSIGNED_SUBSCRIPTION_ACCOUNT = "Unassigned"
+
+data class SubscriptionAccountGroup(
+    val account: String,
+    val subscriptions: List<Subscription>
+)
+
+fun subscriptionAccountName(subscription: Subscription): String =
+    subscription.account.trim().ifEmpty { UNASSIGNED_SUBSCRIPTION_ACCOUNT }
+
+fun subscriptionAccountNames(subscriptions: List<Subscription>): List<String> =
+    subscriptions.map(::subscriptionAccountName).distinct()
+        .sortedWith(compareBy<String> { it.lowercase(Locale.ROOT) }.thenBy { it })
+
+fun groupSubscriptionsByAccount(subscriptions: List<Subscription>): List<SubscriptionAccountGroup> {
+    val grouped = subscriptions.groupBy(::subscriptionAccountName)
+    return subscriptionAccountNames(subscriptions).map { account ->
+        SubscriptionAccountGroup(account, grouped[account].orEmpty())
+    }
+}
+
+fun filterSubscriptionsByAccount(
+    subscriptions: List<Subscription>,
+    account: String?
+): List<Subscription> = if (account == null) subscriptions else subscriptions.filter {
+    subscriptionAccountName(it) == account
+}
+
+private fun parseSubscriptionAmount(amount: String): BigDecimal? =
+    amount.replace(Regex("[^0-9.]"), "").toBigDecimalOrNull()
+
+private fun formatSubscriptionMoney(amount: BigDecimal): String =
+    "\$" + amount.setScale(2, RoundingMode.HALF_UP).toPlainString()
+
+fun formatSubscriptionAmount(amount: String): String =
+    parseSubscriptionAmount(amount)?.let(::formatSubscriptionMoney) ?: "—"
+
+fun calculateAccountTotal(subscriptions: List<Subscription>): String = formatSubscriptionMoney(
+    subscriptions.fold(BigDecimal.ZERO) { total, sub -> total + (parseSubscriptionAmount(sub.amount) ?: BigDecimal.ZERO) }
 )
 
 fun getOrdinal(n: String): String {

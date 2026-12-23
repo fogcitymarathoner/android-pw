@@ -1264,6 +1264,7 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
     var entryToDelete by remember { mutableStateOf<Subscription?>(null) }
     var entryToView by remember { mutableStateOf<Subscription?>(null) }
     val scope = rememberCoroutineScope()
+    val legacyPaymentPeriods = remember(userId) { mutableMapOf<String, String>() }
 
     // Detect if we are using the mock user for testing
     val isMockUser = userId.startsWith("debug_")
@@ -1319,27 +1320,26 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
                                 val memo = child.child("memo").value?.toString() 
                                     ?: child.child("notes").value?.toString() 
                                     ?: ""
-                                val rawActive = child.child("isActive").value ?: child.child("active").value
-                                val isActive = when (rawActive) {
-                                    is Boolean -> rawActive
-                                    is Number -> rawActive.toInt() != 0
-                                    is String -> rawActive.equals("true", ignoreCase = true) || rawActive == "1"
-                                    else -> true
+                                val status = child.child("status").value?.toString()?.lowercase(Locale.ROOT)
+                                val isActive = when (status) {
+                                    "active" -> true
+                                    "inactive" -> false
+                                    else -> subscriptionBoolean(child.child("isActive").value ?: child.child("active").value, true)
                                 }
-                                val rawRecorded = child.child("isRecorded").value ?: child.child("recorded").value
-                                val isRecorded = when (rawRecorded) {
-                                    is Boolean -> rawRecorded
-                                    is Number -> rawRecorded.toInt() != 0
-                                    is String -> rawRecorded.equals("true", ignoreCase = true) || rawRecorded == "1"
-                                    else -> false
-                                }
+                                val legacyRecorded = child.child("recorded").value ?: child.child("isRecorded").value
+                                val payments = parseSubscriptionPayments(child.child("payments").value)
 
                                 if (name.isNotBlank() || dueDate.isNotBlank() || amount.isNotBlank()) {
                                     val childKey = child.key ?: UUID.randomUUID().toString()
+                                    val legacyPeriod = subscriptionPeriodKey(Calendar.getInstance())
+                                    val hasLegacyPayment = payments.isEmpty() && subscriptionBoolean(legacyRecorded)
+                                    if (hasLegacyPayment) legacyPaymentPeriods[childKey] = legacyPeriod
+                                    else legacyPaymentPeriods.remove(childKey)
                                     pathMap[childKey] = Subscription(
                                         id = childKey, name = name, account = account, amount = amount,
                                         dueDate = dueDate, period = period, month = month, calendarDate = calendarDate,
-                                        memo = memo, isActive = isActive, isRecorded = isRecorded
+                                        memo = memo, isActive = isActive,
+                                        payments = migrateLegacySubscriptionPayment(payments, legacyRecorded, legacyPeriod, amount)
                                     )
                                 }
                             }
@@ -1366,15 +1366,23 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
 
     var selectedDateForModal by remember { mutableStateOf<Calendar?>(null) }
 
-    val onToggleRecorded: (Subscription) -> Unit = { sub ->
-        val updated = sub.copy(isRecorded = !sub.isRecorded)
+    val onToggleRecorded: (Subscription, String) -> Unit = { sub, periodKey ->
+        val updated = subscriptionPaymentUpdate(sub, periodKey, !isSubscriptionRecordedForPeriod(sub, periodKey))
         if (isMockUser) {
             subscriptions = subscriptions.map { if (it.id == sub.id) updated else it }
         } else {
             sub.id?.let { id ->
-                Firebase.realtimeDbRef.child("users").child(userId).child("subscriptions").child(id).setValue(updated)
+                val payment = updated.payments.getValue(periodKey)
+                Firebase.realtimeDbRef.child("users").child(userId).child("subscriptions").child(id).updateChildren(
+                    subscriptionLegacyCleanupFields(updated, legacyPaymentPeriods[id]) +
+                        ("payments/$periodKey" to subscriptionPaymentFields(payment))
+                )
             }
         }
+    }
+
+    fun editSubscription(sub: Subscription) {
+        entryToEdit = sub
     }
 
     val filtered = remember(subscriptions, searchQuery, selectedPeriodFilter, showActiveFilter) {
@@ -1386,14 +1394,26 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
             }
             .sortByDueDate()
     }
+    var selectedAccount by remember { mutableStateOf<String?>(null) }
+    val calendarSource = remember(subscriptions, showActiveFilter) {
+        subscriptions.filter { it.isActive == showActiveFilter }.sortByDueDate()
+    }
+    val accountOptions = remember(calendarSource) { subscriptionAccountNames(calendarSource) }
+    val effectiveAccount = selectedAccount?.takeIf { it in accountOptions }
+    LaunchedEffect(selectedAccount, accountOptions) {
+        if (selectedAccount != null && effectiveAccount == null) selectedAccount = null
+    }
+    val calendarSubscriptions = remember(calendarSource, effectiveAccount) {
+        filterSubscriptionsByAccount(calendarSource, effectiveAccount)
+    }
 
     if (showAddDialog) {
-        SubscriptionDialog(onDismiss = { showAddDialog = false }, onSave = { n, a, am, d, p, mth, cd, m, active, recorded ->
-            val newSub = Subscription(id = UUID.randomUUID().toString(), name = n, account = a, amount = am, dueDate = d, period = p, month = mth, calendarDate = cd, memo = m, isActive = active, isRecorded = recorded)
+        SubscriptionDialog(onDismiss = { showAddDialog = false }, onSave = { n, a, am, d, p, mth, cd, m, active ->
+            val newSub = Subscription(id = UUID.randomUUID().toString(), name = n, account = a, amount = am, dueDate = d, period = p, month = mth, calendarDate = cd, memo = m, isActive = active)
             if (isMockUser) {
                 subscriptions = subscriptions + newSub
             } else {
-                Firebase.realtimeDbRef.child("users").child(userId).child("subscriptions").push().setValue(newSub)
+                Firebase.realtimeDbRef.child("users").child(userId).child("subscriptions").push().setValue(subscriptionFields(newSub))
             }
             showAddDialog = false
         })
@@ -1410,15 +1430,16 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
             initialCalendarDate = item.calendarDate,
             initialMemo = item.memo,
             initialIsActive = item.isActive,
-            initialIsRecorded = item.isRecorded,
             onDismiss = { entryToEdit = null }, 
-            onSave = { n, a, am, d, p, mth, cd, m, active, recorded ->
-                val updatedSub = Subscription(id = item.id, name = n, account = a, amount = am, dueDate = d, period = p, month = mth, calendarDate = cd, memo = m, isActive = active, isRecorded = recorded)
+            onSave = { n, a, am, d, p, mth, cd, m, active ->
+                val updatedSub = item.copy(name = n, account = a, amount = am, dueDate = d, period = p, month = mth, calendarDate = cd, memo = m, isActive = active)
                 if (isMockUser) {
                     subscriptions = subscriptions.map { if (it.id == item.id) updatedSub else it }
                 } else {
                     item.id?.let { id ->
-                        Firebase.realtimeDbRef.child("users").child(userId).child("subscriptions").child(id).setValue(updatedSub)
+                        val fields = subscriptionFields(updatedSub).toMutableMap<String, Any?>()
+                        fields.putAll(subscriptionLegacyCleanupFields(updatedSub, legacyPaymentPeriods[id]))
+                        Firebase.realtimeDbRef.child("users").child(userId).child("subscriptions").child(id).updateChildren(fields)
                     }
                 }
                 entryToEdit = null
@@ -1456,24 +1477,24 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
     }
 
     selectedDateForModal?.let { date ->
-        val daySubs = getSubscriptionsForDate(filtered, date)
+        val dayEntries = subscriptionCalendarEntriesForDate(calendarSubscriptions, date)
 
         DateSubscriptionsModal(
             date = date,
-            subscriptions = daySubs,
+            entries = dayEntries,
             onViewItem = { 
                 selectedDateForModal = null
-                entryToView = it 
+                entryToView = it.subscription
             },
             onEditItem = { 
                 selectedDateForModal = null
-                entryToEdit = it 
+                editSubscription(it.subscription)
             },
             onDeleteItem = { 
                 selectedDateForModal = null
-                entryToDelete = it 
+                entryToDelete = it.subscription
             },
-            onToggleRecorded = onToggleRecorded,
+            onToggleRecorded = { onToggleRecorded(it.subscription, it.periodKey) },
             onDismiss = { selectedDateForModal = null }
         )
     }
@@ -1581,22 +1602,29 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
             if (viewMode == "list") {
                 LazyColumn(modifier = Modifier.weight(1f)) {
                     items(filtered, key = { it.id ?: "${it.name}_${it.dueDate}_${it.amount}" }) { item ->
+                        val periodKey = subscriptionPeriodKey(Calendar.getInstance())
                         SubscriptionCard(
-                            item = item, 
+                            item = item,
+                            isRecorded = isSubscriptionRecordedForPeriod(item, periodKey),
                             onView = { entryToView = item },
-                            onEdit = { entryToEdit = item }, 
+                            onEdit = { editSubscription(item) },
                             onDelete = { entryToDelete = item },
-                            onToggleRecorded = onToggleRecorded
+                            onToggleRecorded = { onToggleRecorded(item, periodKey) }
                         )
                     }
                 }
             } else {
                 Box(modifier = Modifier.weight(1f)) {
                     SubscriptionCalendarView(
-                        subscriptions = filtered,
-                        onViewItem = { entryToView = it },
+                        subscriptions = calendarSubscriptions,
+                        accountOptions = accountOptions,
+                        selectedAccount = effectiveAccount,
+                        onAccountSelected = { selectedAccount = it },
+                        onViewItem = { entryToView = it.subscription },
+                        onEditItem = { editSubscription(it.subscription) },
+                        onDeleteItem = { entryToDelete = it.subscription },
                         onSelectDate = { selectedDateForModal = it },
-                        onToggleRecorded = onToggleRecorded
+                        onToggleRecorded = { onToggleRecorded(it.subscription, it.periodKey) }
                     )
                 }
             }
@@ -1605,41 +1633,17 @@ fun SubscriptionsScreen(userId: String, userEmail: String) {
 }
 
 fun getSubscriptionsForDate(subscriptions: List<Subscription>, date: Calendar): List<Subscription> {
-    val day = date.get(Calendar.DAY_OF_MONTH)
-    val monthIdx = date.get(Calendar.MONTH)
-    val months = listOf("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
-
-    return subscriptions.filter { sub ->
-        val dueDay = Regex("(\\d+)").find(sub.dueDate)?.value?.toIntOrNull() ?: -1
-        if (dueDay != day) return@filter false
-        
-        val periodLower = sub.period.lowercase().replace("_", " ")
-        if (periodLower == "annual") {
-            val subMonth = months.indexOfFirst { it.equals(sub.dueDate.split(" ").firstOrNull(), ignoreCase = true) }.takeIf { it != -1 } ?: -1
-            subMonth == monthIdx
-        } else if (periodLower == "every two months") {
-            val startMonthName = sub.dueDate.split(" ").firstOrNull() ?: sub.month
-            val startMonthIndex = months.indexOfFirst { it.equals(startMonthName, ignoreCase = true) }.takeIf { it != -1 } ?: -1
-            if (startMonthIndex != -1) {
-                val monthDiff = (monthIdx - startMonthIndex + 12) % 12
-                monthDiff % 2 == 0
-            } else {
-                true
-            }
-        } else {
-            true
-        }
-    }
+    return subscriptionCalendarEntriesForDate(subscriptions, date).map { it.subscription }
 }
 
 @Composable
 fun DateSubscriptionsModal(
     date: Calendar,
-    subscriptions: List<Subscription>,
-    onViewItem: (Subscription) -> Unit,
-    onEditItem: (Subscription) -> Unit,
-    onDeleteItem: (Subscription) -> Unit,
-    onToggleRecorded: (Subscription) -> Unit = {},
+    entries: List<SubscriptionCalendarEntry>,
+    onViewItem: (SubscriptionCalendarEntry) -> Unit,
+    onEditItem: (SubscriptionCalendarEntry) -> Unit,
+    onDeleteItem: (SubscriptionCalendarEntry) -> Unit,
+    onToggleRecorded: (SubscriptionCalendarEntry) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val currentLocale = remember { Locale.getDefault() }
@@ -1658,15 +1662,15 @@ fun DateSubscriptionsModal(
             Column(
                 modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
             ) {
-                if (subscriptions.isEmpty()) {
+                if (entries.isEmpty()) {
                     Text("No subscriptions due on this date.", style = MaterialTheme.typography.bodyMedium)
                 } else {
-                    subscriptions.forEach { item ->
-                        SubscriptionCard(
-                            item = item,
-                            onView = { onViewItem(item) },
-                            onEdit = { onEditItem(item) },
-                            onDelete = { onDeleteItem(item) },
+                    groupSubscriptionCalendarEntriesByAccount(entries).forEach { group ->
+                        SubscriptionAccountCard(
+                            group = group,
+                            onViewItem = onViewItem,
+                            onEditItem = onEditItem,
+                            onDeleteItem = onDeleteItem,
                             onToggleRecorded = onToggleRecorded
                         )
                     }
@@ -1683,424 +1687,59 @@ fun DateSubscriptionsModal(
 }
 
 @Composable
-fun SubscriptionCalendarView(
-    subscriptions: List<Subscription>, 
-    onViewItem: (Subscription) -> Unit,
-    onSelectDate: (Calendar) -> Unit,
-    onToggleRecorded: (Subscription) -> Unit = {}
+fun SubscriptionAccountCard(
+    group: SubscriptionCalendarAccountGroup,
+    onEditItem: (SubscriptionCalendarEntry) -> Unit,
+    onToggleRecorded: (SubscriptionCalendarEntry) -> Unit,
+    onViewItem: ((SubscriptionCalendarEntry) -> Unit)? = null,
+    onDeleteItem: ((SubscriptionCalendarEntry) -> Unit)? = null
 ) {
-    var calendarState by remember { mutableStateOf(Calendar.getInstance()) }
-    var calendarMode by remember { mutableStateOf("month") } // "month", "week", "day"
-    val currentLocale = remember { Locale.getDefault() }
-
-    val currentMonth = calendarState.get(Calendar.MONTH)
-    val months = remember { listOf("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December") }
-
-    fun getSubscriptionsForDate(date: Calendar): List<Subscription> {
-        val day = date.get(Calendar.DAY_OF_MONTH)
-        val monthIdx = date.get(Calendar.MONTH)
-        return subscriptions.filter { sub ->
-            val dueDay = Regex("(\\d+)").find(sub.dueDate)?.value?.toIntOrNull() ?: -1
-            if (dueDay != day) return@filter false
-            
-            val periodLower = sub.period.lowercase().replace("_", " ")
-            if (periodLower == "annual") {
-                val subMonth = months.indexOfFirst { it.equals(sub.dueDate.split(" ").firstOrNull(), ignoreCase = true) }.takeIf { it != -1 } ?: -1
-                subMonth == monthIdx
-            } else if (periodLower == "every two months") {
-                val startMonthName = sub.dueDate.split(" ").firstOrNull() ?: sub.month
-                val startMonthIndex = months.indexOfFirst { it.equals(startMonthName, ignoreCase = true) }.takeIf { it != -1 } ?: -1
-                if (startMonthIndex != -1) {
-                    val monthDiff = (monthIdx - startMonthIndex + 12) % 12
-                    monthDiff % 2 == 0
-                } else {
-                    true
-                }
-            } else {
-                true
-            }
-        }
-    }
-
-    Column(modifier = Modifier.fillMaxSize().padding(vertical = 8.dp)) {
-        // Mode Selector: Month | Week | Day
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-            horizontalArrangement = Arrangement.Center
-        ) {
-            listOf("month" to "Month", "week" to "Week", "day" to "Day").forEach { (mode, label) ->
-                FilterChip(
-                    selected = calendarMode == mode,
-                    onClick = { calendarMode = mode },
-                    label = { Text(label) },
-                    modifier = Modifier.padding(horizontal = 4.dp).testTag("btn_cal_mode_$mode")
-                )
-            }
-        }
-
-        // Navigation Header
-        Surface(
-            tonalElevation = 2.dp,
-            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-            shape = RoundedCornerShape(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(8.dp), 
-                horizontalArrangement = Arrangement.SpaceBetween, 
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = {
-                    val newCal = calendarState.clone() as Calendar
-                    when (calendarMode) {
-                        "month" -> newCal.add(Calendar.MONTH, -1)
-                        "week" -> newCal.add(Calendar.WEEK_OF_YEAR, -1)
-                        "day" -> newCal.add(Calendar.DAY_OF_YEAR, -1)
-                    }
-                    calendarState = newCal
-                }) { Icon(Icons.Default.ChevronLeft, "Prev") }
-                
-                val titleText = when (calendarMode) {
-                    "month" -> SimpleDateFormat("MMMM yyyy", currentLocale).format(calendarState.time)
-                    "week" -> {
-                        val weekStart = (calendarState.clone() as Calendar).apply { set(Calendar.DAY_OF_WEEK, Calendar.SUNDAY) }
-                        val weekEnd = (calendarState.clone() as Calendar).apply { set(Calendar.DAY_OF_WEEK, Calendar.SATURDAY) }
-                        "${SimpleDateFormat("MMM d", currentLocale).format(weekStart.time)} - ${SimpleDateFormat("MMM d, yyyy", currentLocale).format(weekEnd.time)}"
-                    }
-                    else -> SimpleDateFormat("EEEE, MMM d, yyyy", currentLocale).format(calendarState.time)
-                }
-
-                Text(
-                    text = titleText, 
-                    style = MaterialTheme.typography.titleMedium, 
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.testTag("text_cal_header_title")
-                )
-                
-                IconButton(onClick = {
-                    val newCal = calendarState.clone() as Calendar
-                    when (calendarMode) {
-                        "month" -> newCal.add(Calendar.MONTH, 1)
-                        "week" -> newCal.add(Calendar.WEEK_OF_YEAR, 1)
-                        "day" -> newCal.add(Calendar.DAY_OF_YEAR, 1)
-                    }
-                    calendarState = newCal
-                }) { Icon(Icons.Default.ChevronRight, "Next") }
-            }
-        }
-
-        when (calendarMode) {
-            "month" -> {
-                // Days of Week Header
-                Row(modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
-                    listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat").forEach {
-                        Text(
-                            text = it, 
-                            modifier = Modifier.weight(1f), 
-                            textAlign = TextAlign.Center,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.secondary
-                        )
-                    }
-                }
-
-                val daysInMonth = calendarState.getActualMaximum(Calendar.DAY_OF_MONTH)
-                val firstDayOfMonth = (calendarState.clone() as Calendar).apply { set(Calendar.DAY_OF_MONTH, 1) }
-                val firstDayOfWeek = firstDayOfMonth.get(Calendar.DAY_OF_WEEK)
-                
-                val days = remember(calendarState) {
-                    val list = mutableListOf<Int?>()
-                    repeat(firstDayOfWeek - 1) { list.add(null) }
-                    for (i in 1..daysInMonth) { list.add(i) }
-                    while (list.size % 7 != 0) { list.add(null) }
-                    list
-                }
-
-                val daySubsMap = remember(subscriptions, currentMonth) {
-                    val map = mutableMapOf<Int, List<Subscription>>()
-                    for (day in 1..31) {
-                        val testCal = (calendarState.clone() as Calendar).apply { set(Calendar.DAY_OF_MONTH, day) }
-                        val filteredForDay = getSubscriptionsForDate(testCal)
-                        if (filteredForDay.isNotEmpty()) map[day] = filteredForDay
-                    }
-                    map
-                }
-
-                val rows = days.chunked(7)
-                Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-                    rows.forEach { rowDays ->
-                        Row(modifier = Modifier.fillMaxWidth().height(75.dp)) {
-                            rowDays.forEach { day ->
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(75.dp)
-                                        .border(0.2.dp, Color.LightGray)
-                                        .background(if (day != null && isToday(day, calendarState)) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.1f) else Color.Transparent)
-                                        .then(if (day != null) Modifier.clickable {
-                                            val targetCal = (calendarState.clone() as Calendar).apply { set(Calendar.DAY_OF_MONTH, day) }
-                                            onSelectDate(targetCal)
-                                        } else Modifier)
-                                        .padding(2.dp)
-                                ) {
-                                    if (day != null) {
-                                        val isCurrentDay = isToday(day, calendarState)
-                                        val daySubs = daySubsMap[day] ?: emptyList()
-
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = day.toString(), 
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = if (isCurrentDay) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (isCurrentDay) Color.Black else MaterialTheme.colorScheme.onSurface,
-                                                modifier = Modifier.padding(2.dp)
-                                            )
-                                            if (daySubs.size > 2) {
-                                                Text(
-                                                    text = "+${daySubs.size - 2}", 
-                                                    style = MaterialTheme.typography.labelSmall, 
-                                                    fontSize = 8.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.padding(end = 2.dp)
-                                                )
-                                            }
-                                        }
-
-                                        daySubs.take(2).forEach { sub ->
-                                            val isRed = sub.isRecorded
-                                            Surface(
-                                                color = if (isRed) RecordedCalendarColor else MaterialTheme.colorScheme.secondaryContainer,
-                                                shape = RoundedCornerShape(2.dp),
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(vertical = 1.dp)
-                                                    .clickable { onViewItem(sub) }
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(horizontal = 2.dp, vertical = 1.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.SpaceBetween
-                                                ) {
-                                                    Text(
-                                                        text = sub.name, 
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        fontSize = 8.sp,
-                                                        color = if (isRed) Color.White else MaterialTheme.colorScheme.onSecondaryContainer,
-                                                        modifier = Modifier.weight(1f)
-                                                    )
-                                                    IconButton(
-                                                        onClick = { onToggleRecorded(sub) },
-                                                        modifier = Modifier.size(12.dp)
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = if (isRed) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                                                            contentDescription = "Toggle Recorded",
-                                                            tint = if (isRed) Color.White else MaterialTheme.colorScheme.primary,
-                                                            modifier = Modifier.size(10.dp)
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            "week" -> {
-                val weekStart = (calendarState.clone() as Calendar).apply { set(Calendar.DAY_OF_WEEK, Calendar.SUNDAY) }
-                val weekDays = remember(calendarState) {
-                    (0..6).map { i ->
-                        (weekStart.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, i) }
-                    }
-                }
-
-                Row(modifier = Modifier.fillMaxSize()) {
-                    weekDays.forEach { date ->
-                        val daySubs = getSubscriptionsForDate(date)
-                        val isSelectedToday = isToday(date.get(Calendar.DAY_OF_MONTH), date)
-
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .border(0.2.dp, Color.LightGray)
-                                .background(if (isSelectedToday) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.1f) else Color.Transparent)
-                                .padding(2.dp)
-                        ) {
-                            Surface(
-                                color = if (isSelectedToday) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                                shape = RoundedCornerShape(4.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        onSelectDate(date)
-                                    }
-                            ) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    modifier = Modifier.padding(2.dp)
-                                ) {
-                                    Text(
-                                        text = SimpleDateFormat("EEE", currentLocale).format(date.time),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontSize = 10.sp,
-                                        color = if (isSelectedToday) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    Text(
-                                        text = date.get(Calendar.DAY_OF_MONTH).toString(),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isSelectedToday) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.height(4.dp))
-
-                            Column(
-                                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
-                            ) {
-                                daySubs.forEach { sub ->
-                                    val isRed = sub.isRecorded
-                                    Card(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 2.dp)
-                                            .clickable { onViewItem(sub) },
-                                        colors = CardDefaults.cardColors(
-                                            containerColor = if (isRed) RecordedCalendarColor else MaterialTheme.colorScheme.secondaryContainer,
-                                            contentColor = if (isRed) Color.White else MaterialTheme.colorScheme.onSecondaryContainer
-                                        )
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = sub.name,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.Bold,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    fontSize = 9.sp
-                                                )
-                                                Text(
-                                                    text = sub.amount,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontSize = 8.sp,
-                                                    color = if (isRed) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                            Checkbox(
-                                                checked = isRed,
-                                                onCheckedChange = { onToggleRecorded(sub) },
-                                                modifier = Modifier.size(16.dp).testTag("checkbox_sub_cal_${sub.name}"),
-                                                colors = CheckboxDefaults.colors(
-                                                    checkedColor = Color.White,
-                                                    checkmarkColor = RecordedCalendarColor
-                                                )
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            "day" -> {
-                val daySubs = getSubscriptionsForDate(calendarState)
-
-                Column(
-                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+    val count = group.entries.size
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+            .testTag("sub_account_card_${group.account}"),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+            Text("🏦 ${group.account}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text(
+                "$count subscription${if (count == 1) "" else "s"} · ${calculateAccountTotal(group.entries.map { it.subscription })}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            group.entries.forEach { entry ->
+                val sub = entry.subscription
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable { onEditItem(entry) }
+                        .testTag("account_sub_${sub.id ?: sub.name}"),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (daySubs.isEmpty()) {
-                        Box(
-                            modifier = Modifier.fillMaxWidth().padding(32.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text("No subscriptions due on this date.", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Checkbox(
+                        checked = entry.isRecorded,
+                        onCheckedChange = { onToggleRecorded(entry) },
+                        modifier = Modifier.testTag("checkbox_account_sub_${sub.id ?: sub.name}")
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(sub.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "${formatSubscriptionAmount(sub.amount)} · ${sub.period.replace("_", " ").ifBlank { "monthly" }.lowercase(Locale.ROOT)}",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        if (!sub.isActive || entry.isRecorded) {
+                            Text(
+                                if (!sub.isActive) "Inactive" else "Recorded",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (entry.isRecorded) RecordedCalendarColor else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
-                    } else {
-                        daySubs.forEach { sub ->
-                            val isRed = sub.isRecorded
-                            Card(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 6.dp)
-                                    .clickable { onViewItem(sub) }
-                                    .testTag("day_view_item_${sub.name}"),
-                                colors = CardDefaults.cardColors(
-                                    containerColor = if (isRed) RecordedCalendarColor else MaterialTheme.colorScheme.surfaceVariant,
-                                    contentColor = if (isRed) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(16.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(text = sub.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                            if (isRed) {
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                                Surface(
-                                                    color = Color.White,
-                                                    shape = RoundedCornerShape(12.dp)
-                                                ) {
-                                                    Text(
-                                                        text = "RECORDED",
-                                                        color = RecordedCalendarColor,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        fontWeight = FontWeight.Bold,
-                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                                        fontSize = 9.sp
-                                                    )
-                                                }
-                                            }
-                                        }
-                                        if (sub.account.isNotBlank()) {
-                                            Text(text = "Account: ${sub.account}", style = MaterialTheme.typography.bodySmall, color = if (isRed) Color.White.copy(alpha = 0.9f) else MaterialTheme.colorScheme.onSurfaceVariant)
-                                        }
-                                        Text(
-                                            text = "${sub.amount} • Due: ${sub.dueDate} (${sub.period.replace("_", " ").uppercase()})", 
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = if (isRed) Color.White else MaterialTheme.colorScheme.primary
-                                        )
-                                        if (sub.memo.isNotBlank()) {
-                                            Spacer(modifier = Modifier.height(4.dp))
-                                            Text(text = "Memo: ${sub.memo}", style = MaterialTheme.typography.bodySmall, color = if (isRed) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant)
-                                        }
-                                    }
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Checkbox(
-                                            checked = isRed,
-                                            onCheckedChange = { onToggleRecorded(sub) },
-                                            modifier = Modifier.testTag("checkbox_sub_day_${sub.name}"),
-                                            colors = CheckboxDefaults.colors(
-                                                checkedColor = if (isRed) Color.White else MaterialTheme.colorScheme.primary,
-                                                checkmarkColor = if (isRed) RecordedCalendarColor else Color.White
-                                            )
-                                        )
-                                        Icon(Icons.Default.ChevronRight, contentDescription = "View Details", tint = if (isRed) Color.White else MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                }
-                            }
+                    }
+                    if (onViewItem != null) {
+                        IconButton(onClick = { onViewItem(entry) }) { Icon(Icons.Default.Visibility, "View ${sub.name}") }
+                    }
+                    if (onDeleteItem != null) {
+                        IconButton(onClick = { onDeleteItem(entry) }) {
+                            Icon(Icons.Default.Delete, "Delete ${sub.name}", tint = MaterialTheme.colorScheme.error)
                         }
                     }
                 }
@@ -3867,18 +3506,15 @@ fun SwimSetEditForm(
 @Composable
 fun SubscriptionCard(
     item: Subscription,
+    isRecorded: Boolean,
     onView: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onToggleRecorded: ((Subscription) -> Unit)? = null
 ) {
-    val isRed = item.isRecorded
     Card(
         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).testTag("sub_card_${item.name}"),
-        colors = CardDefaults.cardColors(
-            containerColor = if (isRed) RecordedCalendarColor else MaterialTheme.colorScheme.surface,
-            contentColor = if (isRed) Color.White else MaterialTheme.colorScheme.onSurface
-        )
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(16.dp),
@@ -3886,58 +3522,37 @@ fun SubscriptionCard(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(text = item.name, style = MaterialTheme.typography.titleLarge)
-                    if (isRed) {
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Surface(
-                            color = Color.White,
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text(
-                                text = "RECORDED",
-                                color = RecordedCalendarColor,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                fontSize = 9.sp
-                            )
-                        }
-                    }
-                }
+                Text(text = item.name, style = MaterialTheme.typography.titleLarge)
                 Text(
                     text = "${item.amount} • Due: ${item.dueDate} (${item.period.uppercase()})",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = if (isRed) Color.White.copy(alpha = 0.9f) else MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 if (item.month.isNotBlank() || item.calendarDate.isNotBlank()) {
                     Text(
                         text = "Month: ${item.month.ifBlank { "-" }} • Cal: ${item.calendarDate.ifBlank { "-" }}",
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (isRed) Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (onToggleRecorded != null) {
                     Checkbox(
-                        checked = item.isRecorded,
+                        checked = isRecorded,
                         onCheckedChange = { onToggleRecorded(item) },
                         modifier = Modifier.testTag("checkbox_sub_recorded"),
-                        colors = CheckboxDefaults.colors(
-                            checkedColor = if (isRed) Color.White else MaterialTheme.colorScheme.primary,
-                            checkmarkColor = if (isRed) RecordedCalendarColor else Color.White
-                        )
+                        colors = CheckboxDefaults.colors(checkedColor = MaterialTheme.colorScheme.primary)
                     )
                 }
                 IconButton(onClick = onView, modifier = Modifier.testTag("btn_view_sub")) {
-                    Icon(Icons.Default.Visibility, null, tint = if (isRed) Color.White else MaterialTheme.colorScheme.onSurface)
+                    Icon(Icons.Default.Visibility, null, tint = MaterialTheme.colorScheme.onSurface)
                 }
                 IconButton(onClick = onEdit, modifier = Modifier.testTag("btn_edit_sub")) {
-                    Icon(Icons.Default.Edit, null, tint = if (isRed) Color.White else MaterialTheme.colorScheme.onSurface)
+                    Icon(Icons.Default.Edit, null, tint = MaterialTheme.colorScheme.onSurface)
                 }
                 IconButton(onClick = onDelete, modifier = Modifier.testTag("btn_delete_sub")) {
-                    Icon(Icons.Default.Delete, null, tint = if (isRed) Color.White else MaterialTheme.colorScheme.error)
+                    Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error)
                 }
             }
         }
@@ -4373,28 +3988,23 @@ fun SubscriptionDialog(
     initialCalendarDate: String = "",
     initialMemo: String = "", 
     initialIsActive: Boolean = true,
-    initialIsRecorded: Boolean = false,
     onDismiss: () -> Unit, 
-    onSave: (String, String, String, String, String, String, String, String, Boolean, Boolean) -> Unit
+    onSave: (String, String, String, String, String, String, String, String, Boolean) -> Unit
 ) {
     var n by remember { mutableStateOf(initialName) }
     var a by remember { mutableStateOf(initialAccount) }
     var am by remember { mutableStateOf(initialAmount) }
-    var p by remember { mutableStateOf(initialPeriod) }
+    var p by remember { mutableStateOf(subscriptionPeriodValue(initialPeriod).replace('_', ' ')) }
     var mth by remember { mutableStateOf(initialMonth.ifEmpty { "January" }) }
     var m by remember { mutableStateOf(initialMemo) }
     var isActive by remember { mutableStateOf(initialIsActive) }
-    var isRecorded by remember { mutableStateOf(initialIsRecorded) }
 
     val months = listOf("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
     
     // Parse initial due date components for dropdowns
-    val initialDay = if (initialPeriod == "annual" || initialPeriod == "every two months") {
-        initialDueDate.split(" ").getOrNull(1)?.filter { it.isDigit() } ?: "1"
-    } else {
-        initialDueDate.filter { it.isDigit() }.ifEmpty { "1" }
-    }
-    val initialDueMonth = if (initialPeriod == "annual" || initialPeriod == "every two months") initialDueDate.split(" ").firstOrNull() ?: "January" else "January"
+    val initialDay = subscriptionDueDay(initialDueDate)?.toString() ?: "1"
+    val initialMonthIndex = subscriptionDueMonth(initialDueDate, initialMonth)
+    val initialDueMonth = months.getOrNull(initialMonthIndex) ?: "January"
 
     var selectedDueMonth by remember { mutableStateOf(initialDueMonth) }
     var selectedDueDay by remember { mutableStateOf(initialDay) }
@@ -4559,26 +4169,18 @@ fun SubscriptionDialog(
                 )
             }
 
-            // Recorded state checkbox
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("Recorded", style = MaterialTheme.typography.bodyLarge)
-                Checkbox(
-                    checked = isRecorded,
-                    onCheckedChange = { isRecorded = it },
-                    modifier = Modifier.testTag("checkbox_sub_dialog_recorded")
-                )
-            }
         }
     }, 
     confirmButton = { 
         Button(
             onClick = { 
-                val finalDueDate = if (p == "annual" || p == "every two months") "$selectedDueMonth ${selectedDueDay}${getOrdinal(selectedDueDay)}" else "${selectedDueDay}${getOrdinal(selectedDueDay)}"
-                onSave(n, a, am, finalDueDate, p, mth, formattedCD, m, isActive, isRecorded)
+                val keepExactDate = subscriptionExactDueDate(initialDueDate) != null &&
+                    subscriptionPeriodValue(p) == subscriptionPeriodValue(initialPeriod) &&
+                    selectedDueDay == initialDay && selectedDueMonth == initialDueMonth
+                val finalDueDate = if (keepExactDate) initialDueDate
+                    else if (p == "annual" || p == "every two months") "$selectedDueMonth ${selectedDueDay}${getOrdinal(selectedDueDay)}"
+                    else "${selectedDueDay}${getOrdinal(selectedDueDay)}"
+                onSave(n, a, am, finalDueDate, p, mth, formattedCD, m, isActive)
             },
             modifier = Modifier.testTag("btn_save_sub")
         ) { Text("Save") } 
@@ -4604,7 +4206,6 @@ fun ViewSubscriptionDialog(item: Subscription, onDismiss: () -> Unit) {
                 if (item.month.isNotBlank()) Text("Month: ${item.month}", style = MaterialTheme.typography.bodyLarge)
                 if (item.calendarDate.isNotBlank()) Text("Calendar: ${item.calendarDate}", style = MaterialTheme.typography.bodyLarge)
                 Text("Status: ${if (item.isActive) "Active" else "Inactive"}", style = MaterialTheme.typography.bodyLarge)
-                Text("Recorded: ${if (item.isRecorded) "Yes" else "No"}", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
                 if (item.memo.isNotBlank()) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text("Memo: ${item.memo}", style = MaterialTheme.typography.bodyMedium)
